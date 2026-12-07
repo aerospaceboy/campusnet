@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [switch]$EnableRecovery,
-    [switch]$NoStart
+    [switch]$NoStart,
+    [switch]$ValidateOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,15 +10,19 @@ $TaskName = 'CampusNetGuard'
 $KeeperName = 'CampusNetGuardKeeper'
 $Root = $PSScriptRoot
 $Venv = Join-Path $Root '.venv'
-$Python = Join-Path $Venv 'Scripts\python.exe'
+. (Join-Path $Root 'runtime.ps1')
+$Runtime = Get-CampusNetRuntime -Root $Root
+$Python = $Runtime.Cli
 $Main = Join-Path $Root 'main.py'
 $Launcher = Join-Path $Root 'launch.ps1'
 $KeeperScript = Join-Path $Root 'keeper.ps1'
-if (@($Main, $Launcher, $KeeperScript | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }).Count) {
+$Required = @($Launcher, $KeeperScript)
+if (-not $Runtime.Packaged) { $Required += $Main }
+if (@($Required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }).Count) {
     throw 'The CampusNetGuard launch files are missing.'
 }
 
-if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+if (-not $Runtime.Packaged -and -not $ValidateOnly -and -not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     $launcher = Get-Command py -ErrorAction SilentlyContinue
     if ($launcher) {
         & $launcher.Source -3 -m venv $Venv
@@ -26,13 +31,23 @@ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     }
     if ($LASTEXITCODE -ne 0) { throw 'Virtual environment creation failed.' }
 }
-& $Python -B -c 'import pystray; from PIL import Image'
-if ($LASTEXITCODE -ne 0) {
-    & $Python -m pip install --disable-pip-version-check -r (Join-Path $Root 'requirements.txt')
-    if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+
+if (-not $Runtime.Packaged -and -not $ValidateOnly) {
+    & $Python -B -c 'import pystray; from PIL import Image'
+    if ($LASTEXITCODE -ne 0) {
+        & $Python -m pip install --disable-pip-version-check -r (Join-Path $Root 'requirements.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+    }
+    & $Python -B -m pip check
+    if ($LASTEXITCODE -ne 0) { throw 'Dependency validation failed.' }
 }
-& $Python -B -m pip check
-if ($LASTEXITCODE -ne 0) { throw 'Dependency validation failed.' }
+$Prefix = $Runtime.Prefix
+& $Runtime.Cli @Prefix --package-check
+if ($LASTEXITCODE -ne 0) { throw 'CampusNetGuard runtime validation failed.' }
+if ($ValidateOnly) { return }
+# Validate the existing settings before changing or restarting scheduled tasks.
+& $Runtime.Cli @Prefix --status | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'CampusNetGuard configuration validation failed.' }
 
 $User = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $PowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -79,9 +94,7 @@ function Get-ExistingWorker {
     $Last = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json
     if (-not $Last.pid) { return $null }
     $Worker = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$Last.pid)"
-    $EntryPattern = '(?:^|\s)"?' + [regex]::Escape($Main) + '"?(?=\s|$)'
-    if ($Worker -and $Worker.Name -eq 'pythonw.exe' -and $Worker.CommandLine -and
-        $Worker.CommandLine -match $EntryPattern -and $Worker.CommandLine.Contains('--launch-token')) {
+    if ((Test-CampusNetWorker -Runtime $Runtime -Process $Worker) -and $Worker.CommandLine -match '--launch-token\s') {
         return [pscustomobject]@{ Process = $Worker; Busy = $Last.in_repair -eq $true }
     }
 }

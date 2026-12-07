@@ -24,6 +24,7 @@ from ctypes import wintypes
 from dataclasses import asdict
 from pathlib import Path
 
+from campusnet import __version__
 from campusnet import config as config_mod
 from campusnet import creds, diagnose, events, journal, logsetup, paths, policy, state, wlan
 from campusnet.guard import Guard
@@ -149,6 +150,9 @@ def cmd_status(cfg: dict) -> int:
     attention = (st.get("open_incident") or {}).get("attention")
     if attention:
         print(f"告警 {attention['message']}")
+    stop_marker = Path(paths.data_dir(), "stopped.flag")
+    if stop_marker.is_file():
+        print("守护已停止 " + stop_marker.read_text(encoding="utf-8").strip())
     if st.get("resources"):
         print("进程资源采样 " + json.dumps(st["resources"], ensure_ascii=False))
     if st.get("continuous"):
@@ -208,6 +212,8 @@ def run_daemon(cfg: dict, headless: bool, supervisor_pid: int | None = None) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="武汉理工大学校园网自动认证与断网恢复工具")
+    parser.add_argument("--version", action="version", version=f"CampusNetGuard {__version__}")
+    parser.add_argument("--package-check", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--diagnose", action="store_true", help="执行一次诊断并打印结果")
     parser.add_argument("--verify", action="store_true", help="诊断时额外验证绑定 WLAN 的公网 HTTPS")
     parser.add_argument("--auth-report", action="store_true", help="显示脱敏的 WLAN 配置与认证事件")
@@ -225,6 +231,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true", help="输出调试日志")
     args = parser.parse_args(argv)
 
+    if args.package_check:
+        from campusnet import tray
+        if tray._icon_image((46, 160, 67)).size != (64, 64):
+            raise RuntimeError("Invalid tray image")
+        print(f"CampusNetGuard {__version__} package check OK")
+        return 0
     if args.observe_now:
         policy.observe()
         print("已切换为纯观察")
@@ -249,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = config_mod.ensure()
     cfg["_enforce_live_policy"] = True
-    if args.observe:
+    if args.observe or os.environ.get("CAMPUSNET_TEST_DATA"):
         cfg["automatic_recovery"] = False
     logcfg = cfg.get("log", {})
     logsetup.setup(
@@ -269,4 +281,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except config_mod.ConfigurationError as exc:
+        if sys.stderr is not None:
+            print(f"CampusNetGuard: {exc}", file=sys.stderr)
+        sys.exit(78)

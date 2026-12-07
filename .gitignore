@@ -1,8 +1,10 @@
 /.venv/
+/.venv-build/
 /.workbuddy-ai/
 /evidence/
 /releases/
 /runtime/
+/dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/

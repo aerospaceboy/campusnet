@@ -78,30 +78,34 @@ class WLAN_CONNECTION_ATTRIBUTES(ctypes.Structure):
     ]
 
 
-_wlan = ctypes.WinDLL("wlanapi", use_last_error=True)
-_wlan.WlanOpenHandle.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.HANDLE)]
-_wlan.WlanOpenHandle.restype = wintypes.DWORD
-_wlan.WlanCloseHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-_wlan.WlanCloseHandle.restype = wintypes.DWORD
-_wlan.WlanEnumInterfaces.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(WLAN_INTERFACE_INFO_LIST))]
-_wlan.WlanEnumInterfaces.restype = wintypes.DWORD
-_wlan.WlanQueryInterface.argtypes = [
-    wintypes.HANDLE,
-    ctypes.POINTER(GUID),
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.POINTER(ctypes.c_void_p),
-    ctypes.POINTER(wintypes.DWORD),
-]
-_wlan.WlanQueryInterface.restype = wintypes.DWORD
-_wlan.WlanFreeMemory.argtypes = [ctypes.c_void_p]
-_wlan.WlanFreeMemory.restype = None
-_wlan.WlanGetProfile.argtypes = [
-    wintypes.HANDLE, ctypes.POINTER(GUID), wintypes.LPCWSTR, ctypes.c_void_p,
-    ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
-]
-_wlan.WlanGetProfile.restype = wintypes.DWORD
+try:
+    _wlan = ctypes.WinDLL("wlanapi", use_last_error=True)
+except OSError:
+    _wlan = None
+else:
+    _wlan.WlanOpenHandle.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.HANDLE)]
+    _wlan.WlanOpenHandle.restype = wintypes.DWORD
+    _wlan.WlanCloseHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    _wlan.WlanCloseHandle.restype = wintypes.DWORD
+    _wlan.WlanEnumInterfaces.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(WLAN_INTERFACE_INFO_LIST))]
+    _wlan.WlanEnumInterfaces.restype = wintypes.DWORD
+    _wlan.WlanQueryInterface.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(GUID),
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _wlan.WlanQueryInterface.restype = wintypes.DWORD
+    _wlan.WlanFreeMemory.argtypes = [ctypes.c_void_p]
+    _wlan.WlanFreeMemory.restype = None
+    _wlan.WlanGetProfile.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(GUID), wintypes.LPCWSTR, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    _wlan.WlanGetProfile.restype = wintypes.DWORD
 
 
 @dataclass
@@ -167,6 +171,8 @@ def _connection_state(handle, info: WLAN_INTERFACE_INFO) -> WlanState:
 
 def query(ssid: str = "", interface_guid: str = "") -> WlanState:
     """按明确的 GUID、唯一无线接口或唯一已连接目标的接口选择 WLAN。"""
+    if _wlan is None:
+        return WlanState(error="Windows WLAN API 不可用")
     handle = wintypes.HANDLE()
     negotiated = wintypes.DWORD()
     rc = _wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle))
@@ -232,6 +238,8 @@ def is_ssid_visible(ssid: str, interface_name: str, timeout: int = 20) -> bool |
 
 def profile_audit(interface_guid: str, profile_name: str) -> dict:
     """Request only ordinary profile XML and return an allowlist of non-secret fields."""
+    if _wlan is None:
+        return {"error": "wlan_api_unavailable"}
     guid = GUID.from_buffer_copy(uuid.UUID(interface_guid).bytes_le)
     handle, negotiated = wintypes.HANDLE(), wintypes.DWORD()
     rc = _wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle))

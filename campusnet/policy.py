@@ -72,7 +72,7 @@ def _path() -> str:
 
 
 def permits(ssid: str, guid: str, fault: str) -> bool:
-    if Path(paths.data_dir(), "maintenance.flag").exists():
+    if fault not in {item[0] for item in _SCENARIOS.values()} or Path(paths.data_dir(), "maintenance.flag").exists():
         return False
     data = current()
     return data.get("ssid") == ssid and data.get("interface_guid") == guid and fault in data["enabled_faults"]

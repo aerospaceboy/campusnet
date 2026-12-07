@@ -51,8 +51,9 @@ def atomic_write_json(path: str, obj: dict) -> None:
 def read_json(path: str, default: dict | None = None) -> dict:
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
+            data = json.load(f)
+            return data if isinstance(data, dict) else dict(default or {})
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return dict(default or {})
 
 

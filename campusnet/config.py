@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import copy
+import json
+import math
+
 
 from . import paths
-from .util import atomic_write_json, read_json
+from .util import atomic_write_json
 
 DEFAULTS: dict = {
     # 目标 SSID（WHUT-1X 为 802.1X 增强型，认证后 30 天免认证）
@@ -47,8 +50,57 @@ def _merge(base: dict, override: dict) -> dict:
     return out
 
 
+class ConfigurationError(ValueError):
+    """The configuration needs correction before the guard can start."""
+
+
+def _load_saved() -> dict | None:
+    try:
+        with open(paths.config_path(), encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ConfigurationError(f"配置文件读取失败（{type(exc).__name__}）") from exc
+    if not isinstance(data, dict):
+        raise ConfigurationError("配置文件顶层必须是 JSON 对象")
+    return data
+
+
+def _validated(cfg: dict) -> dict:
+    for key in ("ssid", "dns_test_domain"):
+        if not isinstance(cfg[key], str) or not cfg[key].strip():
+            raise ConfigurationError(f"{key} 必须是非空字符串")
+    if cfg["interface_guid"] is not None and not isinstance(cfg["interface_guid"], str):
+        raise ConfigurationError("interface_guid 必须是字符串或 null")
+    for key in ("automatic_recovery", "enforce_ssid"):
+        if not isinstance(cfg[key], bool):
+            raise ConfigurationError(f"{key} 必须是布尔值")
+    for key in ("targets", "dns_servers"):
+        if not isinstance(cfg[key], list) or any(not isinstance(value, str) for value in cfg[key]):
+            raise ConfigurationError(f"{key} 必须是字符串列表")
+    for key in ("backoff", "log", "tray"):
+        if not isinstance(cfg[key], dict):
+            raise ConfigurationError(f"{key} 必须是 JSON 对象")
+    for values, fields in (
+        (cfg, ("check_interval", "failure_threshold", "probe_timeout")),
+        (cfg["backoff"], ("initial", "max", "factor", "attempts", "cooldown")),
+        (cfg["log"], ("max_bytes", "backup_count")),
+    ):
+        for key in fields:
+            number = values[key]
+            nonnegative = key == "backup_count"
+            if (
+                isinstance(number, bool) or not isinstance(number, (int, float))
+                or (isinstance(number, float) and not math.isfinite(number))
+                or number < 0 or (not nonnegative and number == 0)
+            ):
+                raise ConfigurationError(f"{key} 必须是有效的数值")
+    return cfg
+
+
 def load() -> dict:
-    return _merge(DEFAULTS, read_json(paths.config_path(), {}))
+    return _validated(_merge(DEFAULTS, _load_saved() or {}))
 
 
 def save(cfg: dict) -> None:
@@ -56,7 +108,8 @@ def save(cfg: dict) -> None:
 
 
 def ensure() -> dict:
-    cfg = load()
-    if not read_json(paths.config_path(), {}):
+    saved = _load_saved()
+    cfg = _validated(_merge(DEFAULTS, saved or {}))
+    if saved is None:
         save(cfg)
     return cfg

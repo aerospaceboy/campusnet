@@ -9,7 +9,8 @@ $TaskName = 'CampusNetGuard'
 $Keeper = Join-Path $PSScriptRoot 'keeper.ps1'
 $Main = Join-Path $PSScriptRoot 'main.py'
 $Launcher = Join-Path $PSScriptRoot 'launch.ps1'
-$Python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+. (Join-Path $PSScriptRoot 'runtime.ps1')
+$Runtime = Get-CampusNetRuntime -Root $PSScriptRoot
 $DataDir = Join-Path $env:ProgramData 'CampusNetGuard'
 $Task = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
 $KeeperTask = Get-ScheduledTask -TaskName 'CampusNetGuardKeeper' -TaskPath '\' -ErrorAction SilentlyContinue
@@ -44,10 +45,8 @@ if ($Task) {
 }
 
 # Match this checkout only when a manually started background process is present.
-$escapedMain = [regex]::Escape($Main)
-$entryPattern = '(?:^|\s)(?:"' + $escapedMain + '"|' + $escapedMain + ')(?=\s|$)'
-$Processes = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
-    Where-Object { $_.CommandLine -and $_.CommandLine -match $entryPattern }
+$Processes = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='CampusNetGuard.exe'" |
+    Where-Object { Test-CampusNetWorker -Runtime $Runtime -Process $_ }
 foreach ($Process in $Processes) {
     if ($PSCmdlet.ShouldProcess("PID $($Process.ProcessId)", 'Stop this CampusNetGuard background process')) {
         Stop-Process -Id $Process.ProcessId -ErrorAction Stop
@@ -55,8 +54,9 @@ foreach ($Process in $Processes) {
 }
 
 if ($RemoveLegacyCredential -and $PSCmdlet.ShouldProcess('Windows Credential Manager', 'Remove the legacy web portal credential')) {
-    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'The project Python executable is missing.' }
-    & $Python -B $Main --clear-cred
+    if (-not (Test-Path -LiteralPath $Runtime.Cli -PathType Leaf)) { throw 'The CampusNetGuard runtime is missing.' }
+    $Prefix = $Runtime.Prefix
+    & $Runtime.Cli @Prefix --clear-cred
     if ($LASTEXITCODE -ne 0) { throw 'Legacy credential removal failed.' }
 }
 
