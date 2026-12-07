@@ -127,7 +127,7 @@ def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
     latency = f"  延迟: {d.latency_ms}ms" if d.latency_ms >= 0 else ""
     print(f"公网 TCP  : {_probe_text(d.internet_ok, '可达', '不可达')}{latency}")
     if verify:
-        print(f"公网 HTTPS: {'证书校验和响应验证通过' if verified else '未通过验证'}")
+        print(f"公网 HTTPS: {_probe_text(verified, '证书校验和响应验证通过', '未通过验证')}")
     if d.portal_url:
         print("门户      : 已检测到登录页面")
     print("=" * 56)
@@ -144,11 +144,16 @@ def cmd_status(cfg: dict) -> int:
     print(f"累计检测: {st.get('total_checks', 0)} 次")
     print(f"最近认证: {events.utc_to_local_str(st.get('last_auth_ts') if st.get('last_auth_guid') else None)}")
     print(f"最近通过 HTTPS 复验的修复: {events.utc_to_local_str(st.get('last_verified_recovery_ts'))}")
-    print(f"修复轮次: {retry.get('attempt', 0)}   下次允许重试: {events.utc_to_local_str(retry.get('next_ts') or None)}")
+    print(f"最近修复轮次: {retry.get('attempt', 0)}")
+    if retry.get("fault_attempts"):
+        print("本次故障期间各类型尝试次数: " + json.dumps(retry["fault_attempts"], ensure_ascii=False))
+    if (retry.get("next_ts") or 0) > time.time():
+        print(f"自动修复退避截止: {events.utc_to_local_str(retry['next_ts'])}")
     print(f"待人工处理凭据: {'是' if retry.get('operator_required') else '否'}")
     print("获准自动恢复的故障: " + (", ".join(policy.current()["enabled_faults"]) or "无（纯观察）"))
     attention = (st.get("open_incident") or {}).get("attention")
-    if attention:
+    outside_target = st.get("last_status") in (diagnose.NetStatus.WRONG_SSID.value, diagnose.NetStatus.OFF_TARGET.value)
+    if attention and (not outside_target or attention.get("reason") == "credentials"):
         print(f"告警 {attention['message']}")
     stop_marker = Path(paths.data_dir(), "stopped.flag")
     if stop_marker.is_file():

@@ -26,7 +26,7 @@ class NetStatus(str, Enum):
 STATUS_TEXT = {
     NetStatus.OK: "网络正常",
     NetStatus.WIFI_DISCONNECTED: "Wi-Fi 未连接",
-    NetStatus.WRONG_SSID: "连接了非校园网",
+    NetStatus.WRONG_SSID: "未连接目标 Wi-Fi",
     NetStatus.OFF_TARGET: "已跳过目标网络",
     NetStatus.LINK_FAIL: "目标 WLAN 链路异常",
     NetStatus.AUTH_FAILED: "Windows 802.1X 认证失败",

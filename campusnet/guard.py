@@ -70,6 +70,18 @@ class Guard:
         self.operator_required = bool(retry.get("operator_required", False))
         self.incident_ts = retry.get("incident_ts")
         self.incident = self._st.get("open_incident")
+        self.fault_attempts = dict(retry.get("fault_attempts", {}))
+        if self.enforce_policy and "fault_attempts" not in retry and self.retry_guid:
+            if (self.incident or {}).get("interface_guid") == self.retry_guid:
+                for entry in self.incident.get("actions", []):
+                    actions = entry.get("actions", [])
+                    if actions == ["renew_ip"]:
+                        fault = NetStatus.NO_IP.value
+                    elif actions == ["reconnect"]:
+                        fault = NetStatus.WIFI_DISCONNECTED.value
+                    else:
+                        continue
+                    self.fault_attempts[fault] = self.fault_attempts.get(fault, 0) + 1
 
     def start(self) -> None:
         if not self.alive:
@@ -102,19 +114,34 @@ class Guard:
             not self.enforce_policy or policy.permits(self.ssid, diagnosis.interface_guid, diagnosis.status.value)
         )
 
+    def _retry_limit_reached(self, d: Diagnosis) -> bool:
+        return self.enforce_policy and self.fault_attempts.get(d.status.value, 0) >= self.max_attempts
+
+    def _retry_limit_message(self, d: Diagnosis) -> str:
+        return f"{d.text}，已达到 {self.max_attempts} 次自动修复上限。确认目标网络恢复前暂停此类修复。"
+
     def snapshot(self) -> Snapshot:
         d = self.last_diag
         status = d.text if d else "初始化中"
         if self._mode() == "observe":
             status += "（观察）"
         attention = (self.incident or {}).get("attention", {})
+        other_ssid = bool(d and d.ssid and d.ssid != self.ssid
+                          and d.status in (NetStatus.WRONG_SSID, NetStatus.OFF_TARGET))
+        if other_ssid:
+            status = f"当前连接 {d.ssid}，目标为 {self.ssid}"
+        if attention.get("reason") != "credentials":
+            if other_ssid:
+                attention = {}
+            elif d and self._retry_limit_reached(d) and self.incident:
+                attention = {"message": self._retry_limit_message(d), "key": f"{self.incident['id']}:{d.status.value}"}
         return Snapshot(
             status=status, healthy=bool(d and d.healthy), drop_count=int(self._st.get("drop_count", 0)),
             last_auth=events.utc_to_local_str(self._last_auth_cache),
             last_check=time.strftime("%H:%M:%S", time.localtime(d.ts)) if d else "-",
-            fail_streak=self.fail_streak, paused=self.paused, ssid=d.ssid if d else "",
+            fail_streak=0 if other_ssid else self.fail_streak, paused=self.paused, ssid=d.ssid if d else "",
             detail=d.detail if d else "", recovering=self.recovering,
-            skipped=not d or d.status in (NetStatus.OFF_TARGET, NetStatus.UNKNOWN),
+            skipped=not d or other_ssid or d.status in (NetStatus.OFF_TARGET, NetStatus.UNKNOWN),
             attention=attention.get("message", ""), attention_key=attention.get("key", ""),
         )
 
@@ -176,6 +203,7 @@ class Guard:
         self._st["retry"] = {
             "ssid": self.ssid, "guid": self.retry_guid, "attempt": self.attempt, "next_ts": self.next_attempt_ts,
             "operator_required": self.operator_required, "incident_ts": self.incident_ts,
+            "fault_attempts": self.fault_attempts.copy(),
         }
         self._st["open_incident"] = self.incident
         state.save(self._st)
@@ -238,6 +266,7 @@ class Guard:
 
     def _clear_outage(self) -> None:
         self.fail_streak = self.attempt = 0
+        self.fault_attempts.clear()
         self.next_attempt_ts = 0
         self.incident_ts = None
         self.incident = None
@@ -344,11 +373,13 @@ class Guard:
                 journal.record("escalation", self.run_id, fault=d.status.value, reason="credentials_require_attention")
             self.operator_required = True
             self._alert("credentials", "Windows 拒绝校园网凭据，已停止自动重试。请检查 Windows 认证提示。", d)
-        elif self.enforce_policy and now - self.incident_ts >= 60 and not self._allowed(d):
+        elif (self.enforce_policy and d.status is not NetStatus.WRONG_SSID
+              and now - self.incident_ts >= 60 and not self._allowed(d)):
             self._alert("observe_only", f"{d.text}持续存在；已保留本地故障报告，等待人工处理。", d)
         self._st["consecutive_failures"] = self.fail_streak
         self._save()
-        if not self._allowed(d) or self.paused or self.operator_required or now < self.next_attempt_ts:
+        if (not self._allowed(d) or self.paused or self.operator_required
+                or now < self.next_attempt_ts or self._retry_limit_reached(d)):
             return
         if force or self.fail_streak >= self.threshold:
             confirmed = diagnose.diagnose(self.cfg)
@@ -359,11 +390,15 @@ class Guard:
         if (
             not self._allowed(d) or self.paused or d.healthy or not d.interface_guid or self.operator_required
             or (self.enforce_policy and d.evidence.get("auth_credentials_rejected"))
-            or time.time() < self.next_attempt_ts or not self._repair_lock.acquire(blocking=False)
+            or time.time() < self.next_attempt_ts or self._retry_limit_reached(d)
+            or not self._repair_lock.acquire(blocking=False)
         ):
             return
         try:
-            if self.attempt >= self.max_attempts:
+            fault = d.status.value
+            if self.enforce_policy:
+                self.attempt = self.fault_attempts.get(fault, 0)
+            elif self.attempt >= self.max_attempts:
                 self.attempt = 0
             self.attempt += 1
             actions = self._plan(d)
@@ -376,6 +411,8 @@ class Guard:
             attempt_id = uuid.uuid4().hex
             journal.record("attempt", self.run_id, id=attempt_id, fault=d.status.value, plan=actions, round=self.attempt)
             # Persist before changing the network, also bounding retries after an unexpected exit.
+            if self.enforce_policy:
+                self.fault_attempts[fault] = self.attempt
             delay = self.cooldown if self.attempt >= self.max_attempts else self._backoff_delay()
             self.next_attempt_ts = start + delay
             self.operator_required = bool(d.evidence.get("auth_credentials_rejected"))
@@ -431,7 +468,9 @@ class Guard:
                     if self.operator_required:
                         self._alert("credentials", "Windows 拒绝校园网凭据，已停止自动重试。请检查 Windows 认证提示。", checked)
                     elif self.attempt >= self.max_attempts:
-                        self._alert("retry_limit", f"本轮恢复未通过公网验证，已冷却 {delay} 秒。", checked)
+                        message = (self._retry_limit_message(d) if self.enforce_policy
+                                   else f"本轮恢复未通过公网验证，已冷却 {delay} 秒。")
+                        self._alert("retry_limit", message, checked)
             self._save()
         finally:
             self.recovering = False

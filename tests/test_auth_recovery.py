@@ -151,6 +151,69 @@ class RecoveryTests(unittest.TestCase):
         run.assert_called_once_with("reconnect", GUID)
         self.assertTrue(worker.operator_required)
 
+    def test_formal_retry_budget_survives_cooldown_restart_and_fault_changes(self):
+        cfg = {**config.DEFAULTS, "_enforce_live_policy": True}
+        worker = self.worker(cfg)
+        disconnected = Diagnosis(status=NetStatus.WIFI_DISCONNECTED, interface_guid=GUID)
+        with (
+            patch.object(guard.policy, "permits", return_value=True),
+            patch.object(guard.diagnose, "diagnose", return_value=self.failure),
+            patch.object(worker, "_exec") as run,
+        ):
+            for _ in range(worker.max_attempts):
+                worker.next_attempt_ts = 0
+                worker._remediate(self.failure)
+            self.assertEqual(run.call_count, worker.max_attempts)
+
+        after_restart = self.worker(cfg, worker._st)
+        with (
+            patch.object(guard.policy, "permits", return_value=True),
+            patch.object(guard.diagnose, "diagnose", return_value=self.failure),
+            patch.object(after_restart, "_exec") as run,
+        ):
+            for diagnosis in (self.failure, disconnected, self.failure):
+                after_restart.next_attempt_ts = 0
+                after_restart._remediate(diagnosis)
+            run.assert_called_once_with("reconnect", GUID)
+
+        after_restart.incident_ts = time.time() - 100
+        with (
+            patch.object(guard.diagnose, "diagnose", return_value=self.healthy),
+            patch.object(guard.diagnose, "diagnose_https", return_value=True),
+            patch.object(guard.journal, "archive"),
+            patch.object(after_restart, "_refresh_auth_time"),
+        ):
+            after_restart._cycle_once()
+        self.assertEqual(after_restart.fault_attempts, {})
+
+    def test_formal_startup_keeps_legacy_retry_limit_for_open_incident(self):
+        cfg = {**config.DEFAULTS, "_enforce_live_policy": True}
+        state = {
+            "retry": {"ssid": SSID, "guid": GUID, "attempt": 3},
+            "open_incident": {"id": "legacy", "interface_guid": GUID, "started_ts": 100,
+                              "windows_wlan_events": [], "actions": [{"actions": ["renew_ip"]}] * 3},
+        }
+        worker = self.worker(cfg, state)
+        with (
+            patch.object(guard.policy, "permits", return_value=True),
+            patch.object(guard.diagnose, "diagnose", return_value=self.failure),
+            patch.object(journal, "incident_file"), patch.object(events, "query", return_value=[]),
+            patch.object(worker, "_exec") as run,
+        ):
+            worker._remediate(self.failure)
+            run.assert_not_called()
+
+    def test_tray_distinguishes_other_wifi_from_a_recovery_failure(self):
+        worker = self.worker()
+        worker.incident = {"attention": {"reason": "retry_limit", "message": "Old alert"}}
+        for status in (NetStatus.WRONG_SSID, NetStatus.OFF_TARGET):
+            worker.last_diag = Diagnosis(status=status, ssid="Alternate-WiFi")
+            snap = worker.snapshot()
+            self.assertTrue(snap.skipped)
+            self.assertIn("Alternate-WiFi", snap.status)
+            self.assertIn(SSID, snap.status)
+            self.assertEqual(snap.attention, "")
+
     def test_public_egress_fault_stays_passive(self):
         worker = self.worker()
         public = Diagnosis(status=NetStatus.UPSTREAM_DOWN, interface_guid=GUID)
