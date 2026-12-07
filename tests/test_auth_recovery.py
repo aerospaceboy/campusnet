@@ -1,0 +1,249 @@
+"""Offline regression tests for scoped authentication and bounded recovery."""
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from campusnet import config, diagnose, events, guard, ipcfg, journal, probe, remedy, wlan
+from campusnet.diagnose import Diagnosis, NetStatus
+
+SSID = "WHUT-1X"
+GUID = "{92404A4F-FAD3-4CD9-9A88-E83452D16080}"
+OTHER = "{D8E9BCCC-8041-460E-B053-257E8A4BE125}"
+
+
+def auth_xml(ssid, guid, record, event_id=12013):
+    return f"""<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System><EventID>{event_id}</EventID><EventRecordID>{record}</EventRecordID>
+    <TimeCreated SystemTime="2026-12-07T07:00:00.1234567Z"/></System>
+    <EventData><Data Name="SSID">{ssid}</Data><Data Name="DeviceGuid">{guid}</Data>
+    <Data Name="ErrorCode">0x525</Data><Data Name="User">example-sensitive-identity</Data></EventData>
+    </Event>"""
+
+
+class AuthenticationTests(unittest.TestCase):
+    def test_only_target_interface_and_ssid_are_returned_without_identity(self):
+        fixtures = auth_xml(SSID, OTHER, 5) + auth_xml("Other", GUID, 4) + auth_xml(SSID, GUID, 3)
+        records = events._parse(fixtures, SSID, GUID.lower())
+        self.assertEqual([item.record_id for item in records], [3])
+        self.assertTrue(records[0].credentials_rejected)
+        self.assertNotIn("example-sensitive-identity", str(records[0]))
+
+    def test_newer_success_and_old_failure_are_not_live_authentication_failure(self):
+        now = time.time()
+        hit = events.WlanEvent(12013, now - 5, 10, error=1317)
+        ok = events.WlanEvent(12012, now, 11)
+        with patch.object(events, "query", return_value=[ok, hit]):
+            self.assertIsNone(events.recent_auth_failure(SSID, GUID))
+        with patch.object(events, "query", return_value=[events.WlanEvent(12013, now - 500, 9)]):
+            self.assertIsNone(events.recent_auth_failure(SSID, GUID))
+
+    def test_recent_event_explains_target_failure_separately_from_dhcp(self):
+        link = wlan.WlanState(available=True, connected=True, onex_enabled=True, ssid=SSID, interface_guid=GUID)
+        adapter = ipcfg.AdapterInfo(found=True, name="WLAN", if_index=2)
+        failure = events.WlanEvent(12013, time.time(), 8, error=1317)
+        with (
+            patch.object(wlan, "query", return_value=link),
+            patch.object(ipcfg, "wlan_adapter", return_value=adapter),
+            patch.object(events, "recent_auth_failure", return_value=failure),
+        ):
+            observed = diagnose.diagnose(config.DEFAULTS)
+        self.assertEqual(observed.status, NetStatus.AUTH_FAILED)
+        self.assertEqual(observed.evidence["auth_record_id"], 8)
+
+    def test_associated_ip_and_tcp_can_hide_an_8021x_failure(self):
+        diagnosis = Diagnosis(status=NetStatus.OK, interface_guid=GUID, ssid=SSID, ipv4="192.0.2.10",
+                              gateway_ok=True, dns_ok=True, internet_ok=True, evidence={"onex": True, "if_index": 2})
+        failure = events.WlanEvent(12013, time.time(), 22, error=1317)
+        with (
+            patch.object(diagnose, "verify_public", return_value=False),
+            patch.object(diagnose, "_same_wlan", return_value=True),
+            patch.object(events, "recent_auth_failure", return_value=failure) as read,
+        ):
+            self.assertFalse(diagnose.diagnose_https(diagnosis, SSID))
+        read.assert_called_once_with(SSID, GUID)
+        self.assertEqual(diagnosis.status, NetStatus.AUTH_FAILED)
+        self.assertEqual(diagnosis.evidence["auth_error"], 1317)
+
+    def test_https_failure_without_auth_evidence_remains_an_outlet_fault(self):
+        diagnosis = Diagnosis(status=NetStatus.OK, interface_guid=GUID, evidence={"onex": True})
+        with (
+            patch.object(diagnose, "verify_public", return_value=False),
+            patch.object(diagnose, "_same_wlan", return_value=True),
+            patch.object(events, "recent_auth_failure", return_value=None),
+        ):
+            self.assertFalse(diagnose.diagnose_https(diagnosis, SSID))
+        self.assertEqual(diagnosis.status, NetStatus.UPSTREAM_DOWN)
+
+    def test_roaming_during_https_probe_does_not_infer_auth_failure(self):
+        diagnosis = Diagnosis(status=NetStatus.OK, interface_guid=GUID, evidence={"onex": True})
+        with (
+            patch.object(diagnose, "verify_public", return_value=False),
+            patch.object(diagnose, "_same_wlan", return_value=False),
+            patch.object(events, "recent_auth_failure") as read,
+        ):
+            self.assertIsNone(diagnose.diagnose_https(diagnosis, SSID))
+        self.assertEqual(diagnosis.status, NetStatus.UNKNOWN)
+        read.assert_not_called()
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.failure = Diagnosis(status=NetStatus.NO_IP, interface_guid=GUID, interface_name="WLAN")
+        self.healthy = Diagnosis(status=NetStatus.OK, interface_guid=GUID, interface_name="WLAN", ipv4="192.0.2.10",
+                                 evidence={"if_index": 2})
+        for mock in (
+            patch.object(guard.state, "save"), patch.object(events, "last_success_ts", return_value=None),
+            patch.object(journal, "record"), patch.object(guard.wlan, "query"),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def worker(self, cfg=config.DEFAULTS, state=None):
+        with patch.object(guard.state, "load", return_value=state or {}):
+            instance = guard.Guard(cfg)
+        instance.retry_guid = GUID
+        return instance
+
+    def test_healthy_and_observation_mode_never_dispatch_automatically(self):
+        active = self.worker()
+        observe = self.worker({**config.DEFAULTS, "automatic_recovery": False})
+        for worker, diagnosis in ((active, self.healthy), (observe, self.failure)):
+            with patch.object(guard.diagnose, "diagnose", return_value=diagnosis), patch.object(worker, "_exec") as run:
+                worker._cycle_once(force=True)
+                worker._remediate(diagnosis)
+                run.assert_not_called()
+        self.assertFalse(observe.manual_reconnect())
+
+    def test_failed_public_https_cannot_be_reported_as_a_recovery(self):
+        worker = self.worker()
+        with (
+            patch.object(worker, "_exec", return_value=True),
+            patch.object(guard.diagnose, "diagnose", return_value=self.healthy),
+            patch.object(probe, "verify_https", return_value=False) as https,
+        ):
+            worker._remediate(self.failure)
+        https.assert_called_once_with(2, "192.0.2.10")
+        self.assertTrue(worker.next_attempt_ts > time.time())
+        self.assertNotIn("last_recovery_ts", worker._st)
+
+    def test_limit_enters_cooldown_and_persists_across_daemon_restart(self):
+        worker = self.worker()
+        worker.attempt = worker.max_attempts - 1
+        with patch.object(worker, "_exec") as run, patch.object(guard.diagnose, "diagnose", return_value=self.failure):
+            worker._remediate(self.failure)
+        self.assertTrue(run.called)
+        self.assertGreater(worker.next_attempt_ts - time.time(), worker.cooldown - 3)
+        after_restart = self.worker(state=worker._st)
+        with patch.object(after_restart, "_exec") as run:
+            after_restart._remediate(self.failure)
+            run.assert_not_called()
+
+    def test_rejected_credentials_use_one_native_attempt_then_require_attention(self):
+        worker = self.worker()
+        bad = Diagnosis(status=NetStatus.AUTH_FAILED, interface_guid=GUID, evidence={"auth_credentials_rejected": True})
+        with patch.object(worker, "_exec") as run, patch.object(guard.diagnose, "diagnose", return_value=bad):
+            worker._remediate(bad)
+            worker.next_attempt_ts = 0
+            worker._remediate(bad)
+        run.assert_called_once_with("reconnect", GUID)
+        self.assertTrue(worker.operator_required)
+
+    def test_public_egress_fault_stays_passive(self):
+        worker = self.worker()
+        public = Diagnosis(status=NetStatus.UPSTREAM_DOWN, interface_guid=GUID)
+        with patch.object(worker, "_exec") as run:
+            worker._remediate(public)
+            run.assert_not_called()
+
+    def test_formal_mode_rejects_an_unqualified_fault_even_when_forced(self):
+        worker = self.worker({**config.DEFAULTS, "_enforce_live_policy": True})
+        with patch.object(guard.policy, "permits", return_value=False) as permit, patch.object(worker, "_exec") as run:
+            worker._remediate(self.failure)
+        permit.assert_called_once_with(SSID, GUID, "no_ip")
+        run.assert_not_called()
+
+    def test_formal_mode_never_retries_explicitly_rejected_credentials(self):
+        worker = self.worker({**config.DEFAULTS, "_enforce_live_policy": True})
+        failure = Diagnosis(status=NetStatus.AUTH_FAILED, interface_guid=GUID,
+                            evidence={"auth_credentials_rejected": True})
+        with patch.object(guard.policy, "permits", return_value=True), patch.object(worker, "_exec") as run:
+            worker._remediate(failure)
+        run.assert_not_called()
+
+    def test_pending_incident_stays_open_until_https_passes(self):
+        worker = self.worker({**config.DEFAULTS, "_enforce_live_policy": True})
+        worker.incident_ts = time.time() - 100
+        worker.incident = {"id": "incident", "started_ts": worker.incident_ts, "interface_guid": GUID}
+        def verify(sample, ssid):
+            sample.status = NetStatus.UPSTREAM_DOWN
+            sample.evidence["https_ok"] = False
+            return False
+
+        with (
+            patch.object(worker, "_refresh_auth_time"),
+            patch.object(guard.journal, "archive"),
+            patch.object(guard.journal, "incident_file") as persist,
+            patch.object(guard.policy, "permits", return_value=False),
+            patch.object(guard.diagnose, "diagnose", return_value=self.healthy),
+            patch.object(guard.diagnose, "diagnose_https", side_effect=verify),
+            patch.object(events, "query", return_value=[]),
+        ):
+            worker._cycle_once()
+            worker._alert("observe_only", "repeat", self.healthy)
+        self.assertIsNotNone(worker.incident)
+        self.assertEqual(len(worker.incident["alerts"]), 1)
+        self.assertFalse(worker.incident["latest"]["public_https"])
+        self.assertNotIn("ended_ts", worker.incident)
+        persist.assert_called_once()
+
+    def test_resume_triggers_immediate_check_before_normal_interval(self):
+        worker = self.worker()
+        worker.last_beat = 100.0
+        with (
+            patch.object(worker._stop, "is_set", side_effect=[False, False, True]),
+            patch.object(worker._stop, "wait"),
+            patch.object(guard.power, "awake_seconds", side_effect=[100.0, 101.0]),
+            patch.object(guard.power, "sleep_seconds", side_effect=[20.0, 20.0, 120.0]),
+            patch.object(worker, "_cycle_once") as cycle,
+        ):
+            worker._run()
+        self.assertEqual(cycle.call_count, 2)
+        self.assertEqual(journal.record.call_args_list[1].args[0], "resume")
+
+
+class ReportTests(unittest.TestCase):
+    def test_checkpoints_require_unrounded_continuous_observation_time(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
+            evidence = Path(folder, "evidence")
+            with patch.object(journal, "report", return_value={"longest_continuous_seconds": 24 * 3600 - 0.1}):
+                journal.export_observation_checkpoints()
+            self.assertFalse(evidence.exists())
+            with patch.object(journal, "report", return_value={"longest_continuous_seconds": 24 * 3600}):
+                journal.export_observation_checkpoints()
+            self.assertTrue(Path(evidence, "observation-24h.json").is_file())
+            self.assertFalse(Path(evidence, "observation-72h.json").exists())
+
+    def test_observation_records_do_not_create_a_recovery_success_rate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder, "logs")
+            directory.mkdir()
+            start = time.time() - 22
+            with Path(directory, "guard.log").open("w", encoding="utf-8") as stream:
+                for offset in (0, 10, 20):
+                    sample = {"time": start + offset, "kind": "sample", "mode": "observe",
+                              "interval_s": 10, "status": "ok", "run": "observation"}
+                    stream.write("log " + journal._MARKER + json.dumps(sample) + "\n")
+            with patch.object(journal.paths, "data_dir", return_value=folder):
+                result = journal.report(1)
+        self.assertEqual(result["samples"], 3)
+        self.assertEqual(result["automatic_attempts"], 0)
+        self.assertEqual(result["results"], {})
+        self.assertEqual(result["max_sample_gap_s"], 10)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

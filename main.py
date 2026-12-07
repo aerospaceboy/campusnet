@@ -1,0 +1,272 @@
+"""CampusNetGuard 入口。
+
+用法：
+  pythonw main.py                 后台静默运行（托盘）
+  python  main.py --diagnose      打印一次诊断结果
+  python  main.py --set-cred      把账号密码写入 Windows 凭据管理器
+  python  main.py --clear-cred    删除凭据
+  python  main.py --headless      无托盘运行（用于调试或服务化）
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import getpass
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import uuid
+from ctypes import wintypes
+from dataclasses import asdict
+from pathlib import Path
+
+from campusnet import config as config_mod
+from campusnet import creds, diagnose, events, journal, logsetup, paths, policy, state, wlan
+from campusnet.guard import Guard
+
+log = logging.getLogger("campusnet.main")
+
+ERROR_ALREADY_EXISTS = 183
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+
+def _echo(msg: str) -> None:
+    """pythonw 下 sys.stdout 为 None，直接 print 会抛异常。"""
+    try:
+        if sys.stdout is not None:
+            print(msg)
+        else:
+            log.info(msg)
+    except Exception:
+        pass
+
+
+def acquire_single_instance():
+    """命名互斥体，防止重复启动导致多份守护互相打架。"""
+    ctypes.set_last_error(0)
+    handle = _kernel32.CreateMutexW(None, False, paths.lock_name())
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        _kernel32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def _supervisor(guard: Guard, stop_event: threading.Event, parent_pid: int | None) -> None:
+    """Exit with failure so Task Scheduler can replace the entire process."""
+    parent = _kernel32.OpenProcess(0x00100000, False, parent_pid) if parent_pid else None
+    try:
+        while not stop_event.wait(3):
+            if parent_pid and (not parent or _kernel32.WaitForSingleObject(parent, 0) != 258):
+                log.error("启动监督进程已退出，交由独立守护任务接管")
+                logging.shutdown()
+                os._exit(71)
+            if not guard.alive or guard.heartbeat_age() > 180:
+                log.error("守护线程退出或失去心跳，交由任务计划程序重启进程")
+                logging.shutdown()
+                os._exit(70)
+    finally:
+        if parent:
+            _kernel32.CloseHandle(parent)
+
+
+def cmd_set_cred(cfg: dict) -> int:
+    target = cfg.get("credential_target", "CampusNetGuard/WHUT")
+    print(f"将凭据保存到 Windows 凭据管理器：{target}")
+    print("（密码输入时不回显，也不会写入任何配置文件或日志）")
+    user = input("校园网账号（学号/工号）：").strip()
+    if not user:
+        print("账号为空，已取消")
+        return 2
+    pwd = getpass.getpass("校园网密码：")
+    if not pwd:
+        print("密码为空，已取消")
+        return 2
+    creds.write(target, user, pwd, comment="CampusNetGuard 校园网账号")
+    print("已保存。可在「控制面板 → 凭据管理器 → Windows 凭据」中查看或删除。")
+    return 0
+
+
+def cmd_clear_cred(cfg: dict) -> int:
+    target = cfg.get("credential_target", "CampusNetGuard/WHUT")
+    print("已删除" if creds.delete(target) else "未找到该凭据")
+    return 0
+
+
+def _probe_text(value: bool | None, success: str, failure: str) -> str:
+    if value is None:
+        return "未探测"
+    return success if value else failure
+
+
+def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
+    d = diagnose.diagnose(cfg)
+    verified = diagnose.diagnose_https(d, (cfg.get("ssid") or "").strip()) if verify else None
+    print("=" * 56)
+    print(f"状态      : {d.text} ({d.status.value})")
+    print(f"说明      : {d.detail}")
+    print(f"SSID      : {d.ssid or '-'}   信号: {d.signal}%")
+    print(f"无线接口  : {d.interface_name or '-'}")
+    print(f"IPv4      : {d.ipv4 or '-'}")
+    print(f"网关 ICMP : {d.gateway or '-'}  {_probe_text(d.gateway_ok, '有应答', '无应答')}")
+    print(f"WLAN DNS  : {_probe_text(d.dns_ok, '正常', '解析失败')}")
+    latency = f"  延迟: {d.latency_ms}ms" if d.latency_ms >= 0 else ""
+    print(f"公网 TCP  : {_probe_text(d.internet_ok, '可达', '不可达')}{latency}")
+    if verify:
+        print(f"公网 HTTPS: {'证书校验和响应验证通过' if verified else '未通过验证'}")
+    if d.portal_url:
+        print("门户      : 已检测到登录页面")
+    print("=" * 56)
+    return 0 if d.healthy and (not verify or verified) else 1
+
+
+def cmd_status(cfg: dict) -> int:
+    st = state.load()
+    retry = st.get("retry", {})
+    print(f"上次模式: {st.get('mode', '未知')}   接口: {st.get('last_interface', '未知')}")
+    print(f"上次状态: {st.get('last_status') or '未知'}   检查时间: {events.utc_to_local_str(st.get('last_sample_ts'))}")
+    print(f"记录 PID: {st.get('pid') or '未知'}")
+    print(f"累计掉线: {st.get('drop_count', 0)} 次")
+    print(f"累计检测: {st.get('total_checks', 0)} 次")
+    print(f"最近认证: {events.utc_to_local_str(st.get('last_auth_ts') if st.get('last_auth_guid') else None)}")
+    print(f"最近通过 HTTPS 复验的修复: {events.utc_to_local_str(st.get('last_verified_recovery_ts'))}")
+    print(f"修复轮次: {retry.get('attempt', 0)}   下次允许重试: {events.utc_to_local_str(retry.get('next_ts') or None)}")
+    print(f"待人工处理凭据: {'是' if retry.get('operator_required') else '否'}")
+    print("获准自动恢复的故障: " + (", ".join(policy.current()["enabled_faults"]) or "无（纯观察）"))
+    attention = (st.get("open_incident") or {}).get("attention")
+    if attention:
+        print(f"告警 {attention['message']}")
+    if st.get("resources"):
+        print("进程资源采样 " + json.dumps(st["resources"], ensure_ascii=False))
+    if st.get("continuous"):
+        print("本次连续采样小时数 %.3f" % (st["continuous"]["longest_continuous_seconds"] / 3600))
+    return 0
+
+
+def cmd_auth_report(cfg: dict) -> int:
+    target = cfg.get("ssid") or ""
+    link = wlan.query(target, cfg.get("interface_guid") or "")
+    if not link.interface_guid:
+        print(json.dumps({"error": link.error or "无线接口无法确认"}, ensure_ascii=False))
+        return 1
+    profile = wlan.profile_audit(link.interface_guid, link.profile if link.ssid == target and link.profile else target)
+    observed = events.query(target, link.interface_guid, events.AUDIT_EVENTS, limit=4000)
+    print(json.dumps({
+        "ssid": target, "onex_association": link.connected and link.ssid == target and link.onex_enabled,
+        "profile": profile,
+        "events_available": observed is not None,
+        "events": [{"local_time": events.utc_to_local_str(item.timestamp), **asdict(item)} for item in (observed or [])],
+    }, ensure_ascii=False, indent=2))
+    return 0 if observed is not None and "error" not in profile else 1
+
+
+def run_daemon(cfg: dict, headless: bool, supervisor_pid: int | None = None) -> int:
+    handle = acquire_single_instance()
+    if handle is None:
+        _echo("已有 CampusNetGuard 实例在运行，本次退出。")
+        return 3
+
+    guard = Guard(cfg)
+    guard.start()
+
+    stop_event = threading.Event()
+    threading.Thread(
+        target=_supervisor, args=(guard, stop_event, supervisor_pid), name="watchdog", daemon=True,
+    ).start()
+
+    log.info("CampusNetGuard 启动，SSID=%s，间隔=%ss", cfg.get("ssid"), cfg.get("check_interval"))
+
+    try:
+        if headless or not cfg.get("tray", {}).get("enabled", True):
+            while True:
+                time.sleep(3600)
+        else:
+            from campusnet.tray import TrayApp
+
+            TrayApp(guard).run()
+    except KeyboardInterrupt:
+        log.info("收到 Ctrl+C，准备退出")
+    finally:
+        stop_event.set()
+        guard.stop()
+        _kernel32.CloseHandle(handle)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="武汉理工大学校园网自动认证与断网恢复工具")
+    parser.add_argument("--diagnose", action="store_true", help="执行一次诊断并打印结果")
+    parser.add_argument("--verify", action="store_true", help="诊断时额外验证绑定 WLAN 的公网 HTTPS")
+    parser.add_argument("--auth-report", action="store_true", help="显示脱敏的 WLAN 配置与认证事件")
+    parser.add_argument("--report", type=float, metavar="HOURS", help="读取指定小时数内的运行与恢复证据")
+    parser.add_argument("--observe", action="store_true", help="持续观察，禁用所有守护和托盘修复动作")
+    parser.add_argument("--launch-token", type=uuid.UUID, help=argparse.SUPPRESS)
+    parser.add_argument("--supervisor-pid", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--observe-now", action="store_true", help="清空实际自动恢复许可")
+    parser.add_argument("--enable-verified", type=Path, metavar="EVIDENCE", help="从真实验收目录启用指定故障")
+    parser.add_argument("--enable-fault", action="append", default=[], choices=["wifi_disconnected", "no_ip"])
+    parser.add_argument("--set-cred", action="store_true", help="保存账号密码到凭据管理器")
+    parser.add_argument("--clear-cred", action="store_true", help="删除已保存的凭据")
+    parser.add_argument("--status", action="store_true", help="查看统计信息")
+    parser.add_argument("--headless", action="store_true", help="不显示托盘图标")
+    parser.add_argument("--verbose", action="store_true", help="输出调试日志")
+    args = parser.parse_args(argv)
+
+    if args.observe_now:
+        policy.observe()
+        print("已切换为纯观察")
+        return 0
+    if args.enable_verified:
+        try:
+            print(json.dumps(policy.enable(args.enable_verified, args.enable_fault), ensure_ascii=False, indent=2))
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(str(exc))
+        return 0
+    if args.diagnose and not (args.set_cred or args.clear_cred):
+        return cmd_diagnose(config_mod.load(), args.verify)
+    if args.auth_report:
+        return cmd_auth_report(config_mod.load())
+    if args.report is not None:
+        if not 0 < args.report <= 24 * 90:
+            parser.error("--report HOURS must be greater than 0 and at most 2160")
+        print(json.dumps(journal.report(args.report), ensure_ascii=False, indent=2))
+        return 0
+    if args.status:
+        return cmd_status(config_mod.load())
+
+    cfg = config_mod.ensure()
+    cfg["_enforce_live_policy"] = True
+    if args.observe:
+        cfg["automatic_recovery"] = False
+    logcfg = cfg.get("log", {})
+    logsetup.setup(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        max_bytes=int(logcfg.get("max_bytes", 5 * 1024 * 1024)),
+        backup_count=int(logcfg.get("backup_count", 5)),
+    )
+
+    if args.set_cred:
+        return cmd_set_cred(cfg)
+    if args.clear_cred:
+        return cmd_clear_cred(cfg)
+    result = run_daemon(cfg, args.headless, args.supervisor_pid)
+    if result == 0 and args.launch_token is not None:
+        Path(paths.data_dir(), f"exit-{args.launch_token.hex}.marker").touch(exist_ok=False)
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())

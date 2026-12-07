@@ -1,0 +1,224 @@
+"""通过指定 WLAN 的 IPv4 链路探测 TCP、HTTP、DNS 和网关。"""
+
+from __future__ import annotations
+
+import ctypes
+import http.client
+import ipaddress
+import json
+import random
+import socket
+import ssl
+import struct
+import time
+from dataclasses import dataclass
+from ctypes import wintypes
+
+_IP_UNICAST_IF = 31  # Windows ws2ipdef.h；接口索引使用网络字节序
+_HTTPS_TARGETS = (
+    ("223.5.5.5", "dns.alidns.com", "/resolve"),
+    ("1.12.12.12", "doh.pub", "/dns-query"),
+)
+_icmp = ctypes.WinDLL("iphlpapi", use_last_error=True)
+_icmp.IcmpCreateFile.argtypes = []
+_icmp.IcmpCreateFile.restype = wintypes.HANDLE
+_icmp.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
+_icmp.IcmpCloseHandle.restype = wintypes.BOOL
+_icmp.IcmpSendEcho2Ex.argtypes = [
+    wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+    wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.WORD,
+    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+]
+_icmp.IcmpSendEcho2Ex.restype = wintypes.DWORD
+
+
+def _bind_ipv4(sock: socket.socket, interface_index: int, source_ip: str) -> None:
+    if interface_index <= 0 or not source_ip:
+        raise OSError("缺少无线接口索引或 IPv4 源地址")
+    sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!I", interface_index))
+    sock.bind((source_ip, 0))
+
+
+def _https_response(address: str, host: str, path: str, interface_index: int, source_ip: str, timeout: float) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            _bind_ipv4(sock, interface_index, source_ip)
+            sock.connect((address, 443))
+            with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
+                tls.sendall((
+                    f"GET {path}?name=example.com&type=A HTTP/1.1\r\nHost: {host}\r\n"
+                    "Accept: application/dns-json\r\nConnection: close\r\n\r\n"
+                ).encode("ascii"))
+                with http.client.HTTPResponse(tls) as response:
+                    response.begin()
+                    if response.status != 200:
+                        return False
+                    body = json.loads(response.read(4096))
+                    return body.get("Status") == 0 and any(item.get("type") == 1 for item in body.get("Answer", []))
+    except (OSError, ValueError, AttributeError, TypeError, http.client.HTTPException):
+        return False
+
+
+def verify_https(interface_index: int, source_ip: str, timeout: float = 3.0) -> bool:
+    """Verify a public HTTPS response with normal certificate and hostname validation."""
+    return any(
+        _https_response(address, host, path, interface_index, source_ip, timeout)
+        for address, host, path in _HTTPS_TARGETS
+    )
+
+
+@dataclass
+class ProbeResult:
+    ok: bool
+    latency_ms: int = -1
+    detail: str = ""
+
+
+def tcp_probe(
+    ip: str, port: int = 443, timeout: float = 4.0, *, interface_index: int, source_ip: str
+) -> ProbeResult:
+    start = time.monotonic()
+    try:
+        target = str(ipaddress.IPv4Address(ip))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            _bind_ipv4(sock, interface_index, source_ip)
+            sock.connect((target, port))
+        return ProbeResult(True, int((time.monotonic() - start) * 1000), "tcp ok")
+    except (OSError, ValueError, OverflowError) as exc:
+        return ProbeResult(False, -1, f"{type(exc).__name__}:{exc}")
+
+
+def ping(ip: str, timeout_ms: int = 900, *, source_ip: str) -> bool:
+    """通过 WLAN IPv4 源地址向该网卡的网关发送 ICMP Echo。"""
+    if not ip or not source_ip:
+        return False
+    try:
+        source = int.from_bytes(ipaddress.IPv4Address(source_ip).packed, "little")
+        destination = int.from_bytes(ipaddress.IPv4Address(ip).packed, "little")
+    except ValueError:
+        return False
+    handle = _icmp.IcmpCreateFile()
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        return False
+    try:
+        payload = ctypes.create_string_buffer(b"CG")
+        reply = ctypes.create_string_buffer(128)
+        count = _icmp.IcmpSendEcho2Ex(
+            handle, None, None, None, source, destination, payload, 2,
+            None, reply, ctypes.sizeof(reply), timeout_ms,
+        )
+        address, status = struct.unpack_from("<II", reply)
+        return bool(count and address == destination and status == 0)
+    finally:
+        _icmp.IcmpCloseHandle(handle)
+
+
+@dataclass
+class HttpResult:
+    ok: bool
+    status: int = 0
+    location: str = ""
+    body: str = ""
+    detail: str = ""
+
+
+def http_probe(
+    ip: str, host: str, path: str = "/", timeout: float = 5.0, *,
+    interface_index: int, source_ip: str,
+) -> HttpResult:
+    """直接用 IP 建连并手工拼 Host 头，绕开 DNS 与系统代理。"""
+    req = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        "User-Agent: CampusNetGuard/1.0\r\n"
+        "Accept: */*\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode()
+    try:
+        target = str(ipaddress.IPv4Address(ip))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            _bind_ipv4(sock, interface_index, source_ip)
+            sock.connect((target, 80))
+            sock.sendall(req)
+            chunks = bytearray()
+            while len(chunks) < 8192:
+                data = sock.recv(min(4096, 8192 - len(chunks)))
+                if not data:
+                    break
+                chunks.extend(data)
+        raw = chunks.decode("utf-8", errors="replace")
+    except (OSError, ValueError) as exc:
+        return HttpResult(False, detail=f"{type(exc).__name__}:{exc}")
+
+    head, _, body = raw.partition("\r\n\r\n")
+    lines = head.split("\r\n")
+    status = 0
+    if lines and lines[0].startswith("HTTP/"):
+        parts = lines[0].split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            status = int(parts[1])
+    location = ""
+    for line in lines[1:]:
+        if line.lower().startswith("location:"):
+            location = line.split(":", 1)[1].strip()
+            break
+    return HttpResult(True, status, location, body[:2000], "http ok")
+
+
+def _build_query(name: str, qtype: int = 1) -> tuple[int, bytes]:
+    tid = random.randint(0, 0xFFFF)
+    header = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    labels = [label.encode("idna") for label in name.rstrip(".").split(".")]
+    if any(not 1 <= len(label) <= 63 for label in labels):
+        raise ValueError("无效的 DNS 域名")
+    qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
+    return tid, header + qname + struct.pack(">HH", qtype, 1)
+
+
+def dns_query(
+    server: str, name: str, timeout: float = 3.0, *, interface_index: int, source_ip: str
+) -> list[str]:
+    """向指定 DNS 服务器发 UDP 查询，返回 A 记录。失败返回空列表。"""
+    try:
+        tid, packet = _build_query(name)
+        target = str(ipaddress.IPv4Address(server))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            _bind_ipv4(sock, interface_index, source_ip)
+            sock.connect((target, 53))
+            sock.send(packet)
+            data = sock.recv(4096)
+    except (OSError, ValueError):
+        return []
+
+    if len(data) < 12:
+        return []
+    rid, flags, qd, an = struct.unpack(">HHHH", data[:8])
+    if rid != tid or not (flags & 0x8000) or (flags & 0x020F) or qd != 1:
+        return []
+    idx = 12
+    try:
+        for _ in range(qd):
+            while data[idx] != 0:
+                idx += data[idx] + 1
+            idx += 5
+        out: list[str] = []
+        for _ in range(an):
+            if data[idx] & 0xC0 == 0xC0:
+                idx += 2
+            else:
+                while data[idx] != 0:
+                    idx += data[idx] + 1
+                idx += 1
+            rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[idx:idx + 10])
+            idx += 10
+            rd = data[idx:idx + rdlen]
+            idx += rdlen
+            if rtype == 1 and _rclass == 1 and rdlen == len(rd) == 4:
+                out.append(".".join(str(b) for b in rd))
+        return out
+    except (IndexError, struct.error):
+        return []
