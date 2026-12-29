@@ -2,19 +2,15 @@
 
 面向 Windows 的校园网守护工具，支持武汉理工大学 **WHUT-WLAN** 和 **WHUT-1X**。它通过指定无线网卡检查公网是否可用。启用双网切换后，当前网络失效时会尝试另一条。只有同一网卡通过公网 HTTPS 验证才确认恢复。备用网络可用时会继续使用，避免无故切回。
 
-**[下载 v1.2.1 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.1/CampusNetGuard-1.2.1-windows-x64.zip)** · [SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.1/CampusNetGuard-1.2.1-windows-x64.sha256) · [升级与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
+**[下载 v1.2.2 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.zip)** · [SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.sha256) · [升级与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
 
 本项目由社区维护，与学校无隶属关系。需具备合法校园网使用权限，并在 Windows 中保存目标网络配置。程序沿用 Windows 认证和证书验证。校方要求重新输入凭据或处理账号状态时，可能仍需人工操作。
 
-## v1.2.1 更新
+## v1.2.2 更新
 
-| 遇到的情况 | 本版处理 |
-|---|---|
-| Wi-Fi 已关联，但没有可用 IPv4，扫描也失败了 | 独立复查本机 DHCP 状态。仅对已授权的目标网络和无线接口续约。 |
-| Windows 自动连上无公网网络，第一次切回校园网失败 | 核对原自动连接和本次失败的事件顺序、目标及命令时间。证据匹配且公网仍不可用时，继续尝试另一条校园网。 |
-| 首个公网探测点迟迟没有响应 | 并行尝试备用端点。启用双网时，第一次出口异常仍按正常采样间隔复核。 |
-| 扫描期间暂停守护或撤销许可 | 发出命令前再次核对权限和网卡状态，已取消的操作不消耗重试次数。 |
-| 需要判断一次掉线是否由守护恢复 | 报告区分连接尝试和整次掉线，补充恢复目标的认证事件，并从本地故障文件补回已轮转的切换记录。 |
+本版新增[网关 Ping 明细](#网关-ping-明细)。当网关未通过 ICMP 检查时，可以查看 Windows 返回的错误码、探测实际耗时，以及同一轮 DNS、TCP 和 HTTPS 的结果。成功回包另有 Windows 往返时延（RTT）。
+
+**自动恢复策略与 v1.2.1 一致。** 每次网关检查仍只发送一次 Ping，默认等待上限为 900 毫秒。单次 Ping 失败且 DNS、公网正常时，守护保持当前连接。升级不改变已有恢复权限，也不要求修改配置。
 
 **首次安装默认为观察模式。** 自动切换、直接修复和无感认证试验分别授权。自然认证过期后的无人值守恢复仍待真实事件验证。
 
@@ -27,7 +23,7 @@
 ```powershell
 $ErrorActionPreference = 'Stop'
 Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Force
-$file = 'CampusNetGuard-1.2.1-windows-x64'
+$file = 'CampusNetGuard-1.2.2-windows-x64'
 $expected = ((Get-Content -LiteralPath ".\$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath ".\$file.zip" -Algorithm SHA256).Hash -ne $expected) {
     throw 'SHA-256 mismatch'
@@ -125,6 +121,32 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
 配置、状态和证据默认保存在 `%ProgramData%\CampusNetGuard`。主日志每份默认 5 MiB，保留 5 个备份。认证事件、扫描及切换复验另按月归档，每次故障单独生成报告。连续采样达到 24 小时、72 小时、7 天、14 天、30 天后保存相应快照。运行数据保留在本机，长期使用请关注归档占用。
 
 公网探测会向配置的 DNS、公共 HTTPS 服务和门户检测端点发送联网请求。程序不会将本机报告、账号或网卡清单上传至 GitHub。Windows 管理原生 802.1X 凭据，日常使用无需在程序中输入密码。**请勿将原始日志、故障报告、认证输出、网卡 GUID、MAC、IP、个人 SSID 或配置截图贴到 Issue。** 反馈问题时只需提供程序版本、故障类别、脱敏错误码和复现步骤。
+
+### 网关 Ping 明细
+
+运行 `.\CampusNetGuard.exe --diagnose --verify` 可以查看一次新的探测。以下命令仅读取本机最近 24 小时的记录，不会发起网络请求。
+
+```powershell
+$report = & .\CampusNetGuard.exe --report 24 | Out-String | ConvertFrom-Json
+$ping = $report.gateway_ping
+$ping | Select-Object probes, measured, failed
+$ping.latest | ConvertTo-Json -Depth 4
+$ping.recent_failures | Select-Object -First 5 | ConvertTo-Json -Depth 4
+```
+
+`latest` 显示最近一次有明确结果的探测。`recent_failures` 按时间倒序最多保留 20 条失败明细，附带同轮 DNS、TCP 和 HTTPS 结果。`https` 为 `null` 时，该轮没有确认 HTTPS 结果。`time` 是采样记录时间，失败明细里的 `gateway_ping.started_ts` 是探测开始时间。
+
+| 字段 | 含义 |
+|---|---|
+| `probes` / `measured` / `failed` | 有明确成败的探测次数、带计时的次数、失败次数。未探测或已作废的采样不计入。 |
+| `elapsed_ms` | 本机以单调时钟测得的单次 Ping 耗时，单位为毫秒，不含排队或其他网络探测。 |
+| `rtt_ms` | 成功回包的 Windows 往返时延。0 毫秒是有效读数。 |
+| `status` / `win_error` | `gateway_ping.status` 是回包的 IP_STATUS。创建句柄失败或未收到回包时，`win_error` 保存 Windows 提供的错误码。外层 `status` 表示整轮网络诊断结果。 |
+| `reason` / `started_ts` / `timeout_ms` | 失败原因、探测起点的 Unix 时间和配置的等待上限。默认 900 毫秒，实际耗时单独测量。 |
+
+失败原因包括 `timeout`（11010）、`reply_error`（回包状态异常）、`unexpected_reply`（回复地址不符）、`send_error`（调用返回错误）、`open_error`（句柄不可用）、`no_reply`（无回包且无错误码）和 `invalid_address`（地址无效）。旧版只记录成败的样本仍参与统计，缺失的明细显示为 `null`。新增的 Ping 字段不包含 IP 地址或设备标识。
+
+例如，`reason` 为 `timeout` 且 `win_error` 为 `11010` 时，表示本次 Ping 超时。要判断是否真的掉线，还需结合本轮 DNS、TCP 和前后 HTTPS 结果。网关探测本身无法证明某个应用的会话一直在线。
 
 ## 升级与卸载
 

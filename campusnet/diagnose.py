@@ -193,7 +193,10 @@ def diagnose(cfg: dict) -> Diagnosis:
     if not targets:
         result.detail = "未配置公网 TCP 探测目标"
         return result
-    gateway = _PROBES.submit(probe.ping, result.gateway, source_ip=result.ipv4) if result.gateway else None
+    # The worker fills this per-call object. Publish only after the original WLAN and IP are confirmed.
+    ping_details = {}
+    gateway = (_PROBES.submit(probe.ping, result.gateway, source_ip=result.ipv4, details=ping_details)
+               if result.gateway else None)
     dns = _PROBES.submit(_dns_probe, cfg, adapter, result.ipv4)
     result.internet_ok, result.latency_ms, detail = _internet_probe(
         targets, float(cfg.get("probe_timeout", 4)), interface_index=adapter.if_index, source_ip=result.ipv4,
@@ -222,6 +225,8 @@ def diagnose(cfg: dict) -> Diagnosis:
         result.portal_url = ""
         return result
 
+    if ping_details:
+        result.evidence["gateway_ping"] = ping_details
     if result.internet_ok and result.dns_ok:
         result.status = NetStatus.OK
         result.detail = detail

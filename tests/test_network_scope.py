@@ -6,7 +6,7 @@ import threading
 import unittest
 from contextlib import ExitStack
 from ctypes import wintypes
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from campusnet import config, diagnose, guard, ipcfg, probe, remedy, util, wlan
 
@@ -42,7 +42,7 @@ class ConnectivityTests(unittest.TestCase):
         self.assertEqual(tcp.call_args.kwargs["interface_index"], 17)
         self.assertEqual(tcp.call_args.kwargs["source_ip"], SOURCE)
         dns.assert_called_once_with(DNS, config.DEFAULTS["dns_test_domain"], interface_index=17, source_ip=SOURCE)
-        ping.assert_called_once_with(GATEWAY, source_ip=SOURCE)
+        ping.assert_called_once_with(GATEWAY, source_ip=SOURCE, details=ANY)
 
     def test_gateway_can_ignore_ping_and_network_still_works(self):
         with (

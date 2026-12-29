@@ -135,27 +135,62 @@ def tcp_probe(
         return ProbeResult(False, -1, f"{type(exc).__name__}:{exc}")
 
 
-def ping(ip: str, timeout_ms: int = 900, *, source_ip: str) -> bool:
-    """通过 WLAN IPv4 源地址向该网卡的网关发送 ICMP Echo。"""
+_IP_REQ_TIMED_OUT = 11010
+
+
+def ping(ip: str, timeout_ms: int = 900, *, source_ip: str, details: dict | None = None) -> bool:
+    """Send one source-bound echo. Optional per-call telemetry never includes addresses."""
+    started_ts = time.time()
+    start = time.perf_counter_ns()
+
+    def finish(reason: str, *, status: int | None = None, win_error: int | None = None,
+               rtt_ms: int | None = None) -> bool:
+        if details is not None:
+            elapsed = time.perf_counter_ns() - start
+            details.clear()
+            details["elapsed_ms"] = round(elapsed / 1_000_000, 3)
+            if status is not None:
+                details["status"] = status
+            if rtt_ms is not None:
+                details["rtt_ms"] = rtt_ms
+            if reason != "ok":
+                details.update(reason=reason, started_ts=started_ts, timeout_ms=timeout_ms)
+                if win_error:
+                    details["win_error"] = win_error
+        return reason == "ok"
+
     if not ip or not source_ip:
-        return False
+        return finish("invalid_address")
     try:
         source = int.from_bytes(ipaddress.IPv4Address(source_ip).packed, "little")
         destination = int.from_bytes(ipaddress.IPv4Address(ip).packed, "little")
     except ValueError:
-        return False
+        return finish("invalid_address")
+    # WinDLL(use_last_error=True) holds a thread-local copy. Capture it before closing the handle.
+    ctypes.set_last_error(0)
     handle = _icmp.IcmpCreateFile()
     if not handle or handle == ctypes.c_void_p(-1).value:
-        return False
+        return finish("open_error", win_error=ctypes.get_last_error())
     try:
         payload = ctypes.create_string_buffer(b"CG")
         reply = ctypes.create_string_buffer(128)
+        ctypes.set_last_error(0)
         count = _icmp.IcmpSendEcho2Ex(
             handle, None, None, None, source, destination, payload, 2,
             None, reply, ctypes.sizeof(reply), timeout_ms,
         )
-        address, status = struct.unpack_from("<II", reply)
-        return bool(count and address == destination and status == 0)
+        if not count:
+            error = ctypes.get_last_error()
+            if error == _IP_REQ_TIMED_OUT:
+                return finish("timeout", win_error=error)
+            return finish("send_error" if error else "no_reply", win_error=error)
+        # The first three DWORDs of ICMP_ECHO_REPLY are the address, IP_STATUS and RTT.
+        address, status, rtt_ms = struct.unpack_from("<III", reply)
+        if status:
+            return finish("timeout" if status == _IP_REQ_TIMED_OUT else "reply_error", status=status)
+        if address != destination:
+            return finish("unexpected_reply", status=status)
+        return finish("ok", status=status, rtt_ms=rtt_ms)
     finally:
         _icmp.IcmpCloseHandle(handle)
 

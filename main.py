@@ -132,7 +132,19 @@ def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
     print(f"SSID      : {d.ssid or '-'}   信号: {d.signal}%")
     print(f"无线接口  : {d.interface_name or '-'}")
     print(f"IPv4      : {d.ipv4 or '-'}")
-    print(f"网关 ICMP : {d.gateway or '-'}  {_probe_text(d.gateway_ok, '有应答', '无应答')}")
+    ping = d.evidence.get("gateway_ping") or {}
+    fields = [_probe_text(d.gateway_ok, "有应答", "未通过")]
+    if "elapsed_ms" in ping:
+        fields.append(f"耗时 {ping['elapsed_ms']:.3f} ms")
+    if "rtt_ms" in ping:
+        fields.append(f"RTT {ping['rtt_ms']} ms")
+    if "status" in ping:
+        fields.append(f"IP_STATUS={ping['status']}")
+    if "win_error" in ping:
+        fields.append(f"WinError={ping['win_error']}")
+    if "reason" in ping:
+        fields.append(ping["reason"])
+    print(f"网关 ICMP : {d.gateway or '-'}  {'  '.join(fields)}")
     print(f"WLAN DNS  : {_probe_text(d.dns_ok, '正常', '解析失败')}")
     latency = f"  延迟: {d.latency_ms}ms" if d.latency_ms >= 0 else ""
     print(f"公网 TCP  : {_probe_text(d.internet_ok, '可达', '不可达')}{latency}")

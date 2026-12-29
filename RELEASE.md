@@ -1,15 +1,15 @@
-# CampusNetGuard v1.2.1
+# CampusNetGuard v1.2.2
 
-[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.1) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.0 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.0...v1.2.1)
+[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.2) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.1 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.1...v1.2.2)
 
-## 本版改进
+## 网关 Ping 诊断
 
-本版兼容 v1.2.0 的配置格式，新安装仍采用观察模式。升级不会自动授予新的网络操作权限。
+v1.2.2 兼容 v1.2.1 的配置和已有日志。新安装仍采用观察模式，升级不会自动授予新的网络操作权限。自动恢复判定、重试次数和退避间隔保持不变。
 
-- 修复扫描不可用时已获许可的 DHCP 续约也被阻塞的问题。重连与续约在命令下发前再核对权限和网络状态。
-- 修复 Windows 自动连到无公网网络后，守护自己的一次连接失败可能阻塞后续扫描的问题。只有原自动连接未变、事件编号和时间与本次失败一致时才延续判断。
-- 首个探测点响应缓慢时并行尝试其他端点。授权双网的首次故障复核保持正常采样间隔，两网持续失效时仍按指数退避。
-- 状态查询分别显示程序和上次采样进程的版本。故障报告补充目标网络认证事件，区分连接命令成功率和整次故障的恢复耗时。长时间窗口使用精简采样记录，降低查询时内存占用。
+- 单次探测增加本机实测耗时。成功回包同时显示 Windows RTT。回包异常时记录 IP_STATUS，未收到回包或句柄创建失败时读取 Windows 错误码。
+- `--diagnose --verify` 显示本次探测明细。`--report 24` 中的 `gateway_ping` 汇总最近 24 小时的记录，各轮失败可与同轮 DNS、TCP 和 HTTPS 结果对照。报告最多列出最近 20 条失败，仍统计窗口内所有有效探测。
+- 旧版样本只保留当时的成败结果，错误码和耗时不作推算。测试时间窗内没有发起的 HTTPS 检查也不记为失败。
+- 保留原先的网卡绑定和 900 毫秒默认等待上限。新增诊断不会为一次检测额外发送 Ping，也不会因网关单次未应答而切换公网正常的连接。
 
 ## 延续的双网能力
 
@@ -21,7 +21,7 @@
 
 ## 安装和迁移
 
-发行文件包括 `CampusNetGuard-1.2.1-windows-x64.zip` 和 `CampusNetGuard-1.2.1-windows-x64.sha256`。完整解压即可运行，无需另装 Python。二进制未签名。请从本仓库 Releases 取得文件并校验。
+发行文件包括 [CampusNetGuard-1.2.2-windows-x64.zip](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.zip) 和[对应的 SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.sha256)。校验后完整解压，无需另装 Python。二进制未签名。
 
 旧版升级时保留旧目录和本机数据备份。先在旧目录卸载任务，默认保留数据。在新目录运行 `.\install.ps1 -ValidateOnly` 预检，再以原用户安装。不要在守护程序运行时覆盖文件，也不要同时注册源码版和打包版。回滚时先卸载新目录的任务，再从原目录安装旧版。
 
@@ -38,7 +38,7 @@ $python = '.\.venv-build\Scripts\python.exe'
 & $python -m pip check
 & $python -B -m unittest discover -s tests -v
 & $python -B tools/build_windows.py
-Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.1-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.2-windows-x64.zip
 ```
 
 打包脚本从上游下载第三方许可文本及 pystray 源码，在临时目录构建，检查版本、托盘模块和 ZIP 完整性，输出 ZIP 与校验文件。详见 [第三方组件说明](THIRD_PARTY_NOTICES.md)。不同构建的文件时间等元数据可能不同，校验文件对应同一次构建。

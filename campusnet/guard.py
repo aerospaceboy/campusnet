@@ -305,6 +305,7 @@ class Guard:
             "ssid": d.ssid if d.ssid in (self.ssid, *self.failover_scope[:2]) else "",
             "target_associated": d.ssid == self.ssid, "ipv4_assigned": bool(d.ipv4),
             "gateway_configured": bool(d.gateway), "gateway_icmp": d.gateway_ok,
+            "gateway_ping": d.evidence.get("gateway_ping"),
             "wlan_dns": d.dns_ok, "public_tcp": d.internet_ok,
             "public_https": d.evidence.get("https_ok") if https is None else https,
             "credentials_need_attention": bool(d.evidence.get("auth_credentials_rejected")),
@@ -504,6 +505,7 @@ class Guard:
             https=d.evidence.get("https_ok"),
             other_association=bool(d.ssid and d.ssid != self.ssid and d.ssid not in self.failover_scope[:2]),
             gw=d.gateway_ok, dns=d.dns_ok, tcp=d.internet_ok, tcp_ms=d.latency_ms,
+            gateway_ping=d.evidence.get("gateway_ping"),
         )
         if now - self._auth_read_at >= 300:
             self._refresh_auth_time(d.interface_guid)
@@ -723,6 +725,7 @@ class Guard:
             "scan_id": scan.scan_id,
             "status": checked.status.value, "verified": action == "connected" and self._verified_target(checked, target),
             "public_https": checked.evidence.get("https_ok"),
+            "gw": checked.gateway_ok, "gateway_ping": checked.evidence.get("gateway_ping"),
             "duration_s": round(time.time() - start, 3),
         }
         if auto_join:
@@ -844,6 +847,7 @@ class Guard:
                                      or (confirmed.status is NetStatus.NO_IP and not confirmed.ipv4)))
                 journal.record("failover_precheck", self.run_id, scan_id=scan.scan_id, initial=d.status.value,
                                confirmed=confirmed.status.value, same_link=same_link,
+                               gw=confirmed.gateway_ok, gateway_ping=confirmed.evidence.get("gateway_ping"),
                                public_https=confirmed.evidence.get("https_ok"), proceed=same_link and still_failed)
                 if same_link and self._verified_target(confirmed, self.ssid):
                     self._finish_observed(confirmed, time.time())

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import heapq
 import json
 import logging
 import math
@@ -31,6 +32,43 @@ class _Sample(NamedTuple):
     interval: float
     paused: bool
     segment_start: float | None
+
+
+class _GatewayPings:
+    """Count only completed gateway probes. Do not infer codes for older, boolean-only samples."""
+
+    def __init__(self) -> None:
+        self.probes = self.measured = self.failed = 0
+        self.latest = None
+        self.failures = []
+
+    def add(self, sample: dict) -> None:
+        ok = sample.get("gw")
+        if not isinstance(ok, bool):
+            return
+        self.probes += 1
+        details = sample.get("gateway_ping")
+        if isinstance(details, dict) and "elapsed_ms" in details:
+            self.measured += 1
+        else:
+            details = None
+        if self.latest is None or sample["time"] > self.latest["time"]:
+            self.latest = {"time": sample["time"], "ok": ok, "gateway_ping": details}
+        if ok:
+            return
+        self.failed += 1
+        row = {k: sample.get(k) for k in ("time", "status", "dns", "tcp", "tcp_ms", "https")}
+        row["gateway_ping"] = details
+        # Rotation can put older records after newer ones. Bound memory even during prolonged outages.
+        heapq.heappush(self.failures, (sample["time"], self.failed, row))
+        if len(self.failures) > 20:
+            heapq.heappop(self.failures)
+
+    def summary(self) -> dict:
+        return {
+            "probes": self.probes, "measured": self.measured, "failed": self.failed,
+            "latest": self.latest, "recent_failures": [r for _, _, r in sorted(self.failures, reverse=True)],
+        }
 
 
 def incident_outcome(incident: dict) -> str:
@@ -162,6 +200,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
     samples = []
     modes = collections.Counter()
     statuses = collections.Counter()
+    gateway_pings = _GatewayPings()
     runs = {}
     for path in Path(paths.data_dir(), "logs").glob("guard.log*"):
         try:
@@ -187,6 +226,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
                                                        bool(item.get("paused")), item.get("segment_start")))
                                 modes[mode] += 1
                                 statuses[status] += 1
+                                gateway_pings.add(item)
                             elif isinstance(item["kind"], str) and item["kind"] != "https_baseline":
                                 records.append(item)
                         except (ValueError, KeyError, TypeError):
@@ -232,6 +272,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
         "samples": len(samples),
         "modes": dict(modes),
         "status_counts": dict(statuses),
+        "gateway_ping": gateway_pings.summary(),
         "failover_summary": {**_failover_summary(switches), "restored_from_incidents": restored},
         "outage_summary": outages,
         "first_sample_ts": samples[0].time if samples else None,
