@@ -68,8 +68,11 @@ class FailoverTests(unittest.TestCase):
             return True
         return None
 
-    def connect(self, target, timeout, *, interface_guid, switch_from, permit_switch, confirm_source=None, scan=None):
+    def connect(self, target, timeout, *, interface_guid, switch_from, permit_switch, confirm_source=None, scan=None,
+                no_ip_if_index=None):
         self.assertEqual(interface_guid, GUID)
+        if no_ip_if_index is not None:
+            self.assertEqual((self.current, target, no_ip_if_index), (BACKUP, PRIMARY, 3))
         if self.current:
             self.assertEqual(switch_from, (self.current,))
         if scan is not None:
@@ -86,6 +89,208 @@ class FailoverTests(unittest.TestCase):
             worker = guard.Guard(self.cfg)
         worker._remediate = lambda sample: self.repairs.append((sample.ssid, sample.status))
         return worker
+
+    def _reauth_case(self):
+        self.current = BACKUP
+        self.status = {BACKUP: NetStatus.NO_IP, PRIMARY: NetStatus.OK}
+        self.cfg.update(check_interval=10, failure_threshold=2)
+        self.details = {"onex": True, "if_index": 3, "dhcp_enabled": True}
+        self.proof = {"auth_id": 81, "auth_ts": 9970, "dhcp_id": 24, "dhcp_ts": 9996,
+                      "no_address_id": 6, "no_address_ts": 9997}
+
+        def read(cfg):
+            d = self.sample(cfg)
+            d.evidence.update(self.details)
+            return d
+
+        for key, mocked in (
+            ("clock", patch.object(guard.time, "time", return_value=10000)),
+            ("proof_query", patch.object(guard.events, "reauth_renewal_timeout", return_value=self.proof)),
+            ("diagnosis", patch.object(guard.diagnose, "diagnose", side_effect=read)),
+            ("audit", patch.object(guard.journal, "record")),
+        ):
+            setattr(self, key, mocked.start())
+            self.addCleanup(mocked.stop)
+        return self.worker()
+
+    def test_reauth_worker_actually_polls_after_five_seconds_then_returns_to_ten(self):
+        w = self._reauth_case()
+        w.last_beat = 10000
+
+        def advance(seconds):
+            self.clock.return_value += seconds
+            if self.clock.return_value >= 10016:
+                w._stop.set()
+
+        with (patch.object(guard.power, "awake_seconds", side_effect=lambda: self.clock.return_value),
+              patch.object(guard.power, "sleep_seconds", return_value=0),
+              patch.object(w._stop, "wait", side_effect=advance),
+              patch.object(guard.journal, "export_observation_checkpoints")):
+            w._run()
+        samples = [call.kwargs for call in self.audit.call_args_list if call.args[0] == "sample"]
+        self.assertEqual([s["time"] for s in samples], [10000, 10005, 10015])
+        self.assertEqual([s["interval_s"] for s in samples], [5, 10, 10])
+        self.assertEqual(self.switches, [PRIMARY])
+        self.assertEqual(self.scans.call_count, 1)
+        self.assertEqual(self.repairs, [])
+        self.assertTrue(w._st["last_https"]["verified"])
+        self.assertIsNone(w.incident)
+
+    def test_reauth_after_inconclusive_sample_needs_two_valid_no_ip_checks(self):
+        w = self._reauth_case()
+        for at, status, streak, period in (
+            (9989, NetStatus.LINK_FAIL, 1, 10), (9997, NetStatus.UNKNOWN, 0, 10),
+            (10000, NetStatus.NO_IP, 1, 5),
+        ):
+            self.status[BACKUP] = status
+            self.clock.return_value = at
+            w._cycle_once()
+            self.assertEqual((w.fail_streak, w._poll_period), (streak, period))
+            self.assertEqual(self.switches, [])
+            self.scans.assert_not_called()
+        self.clock.return_value = 10005
+        w._cycle_once()
+        self.assertEqual(self.switches, [PRIMARY])
+        self.assertEqual(self.proof_query.call_count, 3)
+        self.assertEqual(self.repairs, [])
+        self.assertEqual(w._poll_period, 10)
+
+    def test_reauth_not_armed_by_healthy_link_disabled_dhcp_rejection_or_ordinary_failure(self):
+        self._reauth_case()
+        for status, change in (
+            (NetStatus.OK, {}), (NetStatus.LINK_FAIL, {}), (NetStatus.AUTH_FAILED, {}),
+            (NetStatus.NO_IP, {"dhcp_enabled": False}), (NetStatus.NO_IP, {"onex": False}),
+            (NetStatus.NO_IP, {"auth_credentials_rejected": True}), (NetStatus.NO_IP, {"if_index": 0}),
+        ):
+            with self.subTest(status=status, change=change), patch.dict(self.details, change):
+                self.status[BACKUP] = status
+                w = self.worker()
+                w._cycle_once()
+                self.assertEqual(w._poll_period, 10)
+        self.current = PRIMARY
+        self.status[PRIMARY] = NetStatus.NO_IP
+        self.worker()._cycle_once()
+        self.proof_query.assert_not_called()
+        self.scans.assert_not_called()
+        self.assertEqual(self.switches, [])
+
+    def test_reauth_preserves_observation_interval_cooldowns_and_limits(self):
+        self._reauth_case()
+        for key, value in (("auto_enabled", False), ("enforce_policy", False), ("threshold", 3),
+                           ("interval", 4), ("next_attempt_ts", 10100), ("operator_required", True),
+                           ("failover", {"phase": "recheck", "next_check_ts": 10120}),
+                           ("rejected_ssids", {PRIMARY}), ("fault_attempts", {"no_ip": 3})):
+            with self.subTest(key=key):
+                # Start on the same saved network so selection cannot exchange its retry budget.
+                w = self.worker({"retry": {"ssid": BACKUP, "guid": GUID,
+                                           "failover_scope": [PRIMARY, BACKUP, GUID]}})
+                setattr(w, key, value)
+                w._cycle_once()
+                self.assertEqual(w._poll_period, w.interval)
+        self.proof_query.assert_not_called()
+        self.assertFalse(self.switches or self.repairs)
+
+    def test_reauth_absent_or_stale_proof_retains_ten_seconds(self):
+        self._reauth_case()
+        for proof in (None, {**self.proof, "no_address_ts": 9987}, {**self.proof, "no_address_ts": 10001}):
+            self.proof_query.return_value = proof
+            w = self.worker()
+            w._cycle_once()
+            self.assertEqual(w._poll_period, 10)
+        self.proof_query.return_value = self.proof
+        w = self.worker({"last_ok_ts": 9998})
+        w._cycle_once()
+        self.assertEqual(w._poll_period, 10)
+        self.assertFalse(self.switches or self.repairs)
+
+    def test_reauth_cancels_if_original_recovers_during_scan(self):
+        w = self._reauth_case()
+        w._cycle_once()
+
+        def recover(*args, **kwargs):
+            self.status[BACKUP] = NetStatus.OK
+            return self.scan(*args, **kwargs)
+
+        self.scans.side_effect = recover
+        self.clock.return_value += 5
+        w._cycle_once()
+        self.assertEqual(self.scans.call_count, 1)
+        self.assertFalse(self.switches or self.repairs)
+        self.assertIsNone(w.incident)
+        self.assertEqual(w.ssid, BACKUP)
+        self.assertTrue(w._st["last_https"]["verified"])
+
+    def test_reauth_cancels_if_first_connection_changed_or_proof_disappears(self):
+        self._reauth_case()
+        for change in ("index", "renewal", "proof", "status", "healthy", "permission"):
+            with self.subTest(change=change):
+                self.status[BACKUP] = NetStatus.NO_IP
+                self.details["if_index"] = 3
+                self.proof_query.return_value = self.proof
+                self.clock.return_value = 10000
+                w = self.worker()
+                w._cycle_once()
+                self.assertEqual(w._poll_period, 5)
+                if change == "index":
+                    self.details["if_index"] = 4
+                if change == "renewal":
+                    self.proof_query.return_value = {**self.proof, "dhcp_id": 25}
+                if change == "proof":
+                    self.proof_query.return_value = None
+                if change == "status":
+                    self.status[BACKUP] = NetStatus.DNS_FAIL
+                if change == "healthy":
+                    self.status[BACKUP] = NetStatus.OK
+                if change == "permission":
+                    w.auto_enabled = False
+                self.clock.return_value += 5
+                w._cycle_once()
+                self.assertFalse(self.switches or self.repairs)
+                self.scans.assert_not_called()
+                self.assertIsNone(w._pending_recheck)
+
+    def test_reauth_no_early_dhcp_or_switch_if_scan_or_final_evidence_fails(self):
+        self._reauth_case()
+        for reason in ("hidden", "timeout", "changed"):
+            with self.subTest(reason=reason):
+                self.clock.return_value = 10000
+                w = self.worker()
+                self.scans.side_effect = self.scan
+                self.visible = {BACKUP} if reason == "hidden" else {BACKUP, PRIMARY}
+                if reason == "timeout":
+                    self.scans.side_effect = None
+                    self.scans.return_value = wlan.ScanResult(GUID, "timeout", {})
+                if reason == "changed":
+                    self.proof_query.side_effect = [self.proof, self.proof, None]
+                w._cycle_once()
+                self.clock.return_value += 5
+                w._cycle_once()
+                self.assertFalse(self.switches or self.repairs)
+                self.assertFalse(w.failover.get("connection_attempts"))
+                self.assertEqual(w._poll_period, 5)
+
+    def test_reauth_missing_backup_keeps_original_deadline_for_custom_intervals(self):
+        w = self._reauth_case()
+        w.interval = 25
+        self.visible = {BACKUP}
+        w._cycle_once()
+        self.assertEqual(w._poll_period, 5)
+        self.clock.return_value += 5
+        w._cycle_once()
+        self.assertEqual(w._poll_period, 20)
+        self.assertFalse(self.switches or self.repairs)
+
+    def test_reauth_once_per_incident_even_after_restart(self):
+        w = self._reauth_case()
+        w._cycle_once()
+        self.assertEqual(w._poll_period, 5)
+        self.assertEqual(w._st["open_incident"]["fast_recheck"]["dhcp_id"], self.proof["dhcp_id"])
+        restarted = self.worker(w._st)
+        self.clock.return_value += 1
+        restarted._cycle_once()
+        self.assertEqual(restarted._poll_period, 10)
+        self.assertEqual(self.proof_query.call_count, 1)
+        self.assertFalse(self.switches or self.repairs)
 
     def test_recovery_matrix(self):
         """320 combinations, using a virtual clock and the simulated WLAN above."""

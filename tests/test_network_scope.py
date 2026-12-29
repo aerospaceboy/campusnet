@@ -351,6 +351,32 @@ class RepairTests(unittest.TestCase):
                 self.assertTrue(result.reason)
                 self.command.assert_not_called()
 
+    def test_fast_recheck_checks_dhcp_ip_and_interface_again_at_dispatch(self):
+        self.wlan.ssid = SSID
+        self.wlan.onex_enabled = True
+        self.adapter.dhcp_enabled = True
+        for reason in ("ipv4", "index", "static", "onex", "disconnected"):
+            self.wlan.connected = self.wlan.onex_enabled = self.adapter.dhcp_enabled = True
+            self.adapter.ipv4.clear()
+
+            def confirm():
+                if reason == "ipv4":
+                    self.adapter.ipv4.append(SOURCE)
+                if reason == "static":
+                    self.adapter.dhcp_enabled = False
+                if reason == "onex":
+                    self.wlan.onex_enabled = False
+                if reason == "disconnected":
+                    self.wlan.connected = False
+                return True
+
+            with self.subTest(reason=reason):
+                result = remedy.reconnect("WHUT-WLAN", interface_guid=GUID, switch_from=(SSID,),
+                                          no_ip_if_index=self.adapter.if_index + int(reason == "index"),
+                                          confirm_source=confirm)
+                self.assertEqual(result.reason, "source_changed")
+                self.command.assert_not_called()
+
     def test_reconnect_only_touches_selected_interface(self):
         self.assertTrue(remedy.reconnect(SSID, interface_guid=GUID).ok)
         self.assertEqual([call.args[0] for call in self.command.call_args_list], [

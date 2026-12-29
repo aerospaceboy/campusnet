@@ -184,6 +184,7 @@ def diagnose(cfg: dict) -> Diagnosis:
     result.ipv4 = adapter.ipv4[0] if adapter.ipv4 else ""
     if not result.ipv4:
         result.status = NetStatus.NO_IP
+        result.evidence["dhcp_enabled"] = adapter.dhcp_enabled
         result.detail = f"{adapter.name} 已关联 {target}，尚无可用 IPv4 地址"
         if state.onex_enabled:
             _record_auth_failure(result, target)

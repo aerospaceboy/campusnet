@@ -23,6 +23,112 @@ def auth_xml(ssid, guid, record, event_id=12013):
     </Event>"""
 
 
+class ReauthEvidenceTests(unittest.TestCase):
+    """Synthetic Windows XML, newest first as returned by wevtutil /rd:true."""
+    now = 1735714832.0  # 2025-01-01 07:00:32 UTC
+    # Synthetic, locally administered addresses in the two Windows event formats.
+    source = bytes((2, 0, 0, 0, 0, 1))
+    other = bytes((2, 0, 0, 0, 0, 2))
+
+    @staticmethod
+    def event(kind, second, number, **fields):
+        data = "".join(f'<Data Name="{key}">{value}</Data>' for key, value in fields.items())
+        return f"""<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+        <System><EventID>{kind}</EventID><EventRecordID>{number}</EventRecordID>
+        <TimeCreated SystemTime="2025-01-01T07:00:{second:02d}.0000000Z"/></System>
+        <EventData>{data}</EventData></Event>"""
+
+    def setUp(self):
+        shared = dict(SSID=SSID, ConnectionId="0x2a", DeviceGuid=GUID, LocalMac=self.source.hex(":"))
+        v4 = dict(InterfaceGuid=GUID, Family=0, Capability=0)
+        self.channels = {
+            events.LOG: [
+                self.event(12012, 3, 14, **shared, User="example-user"),
+                self.event(12014, 2, 13, **shared, RestartReason="MSM 启动"),
+                self.event(12011, 2, 12, **shared),
+                self.event(8001, 1, 11, SSID=SSID, ConnectionId="0x2a", InterfaceGuid=GUID),
+            ],
+            events.DHCP_LOG: [
+                self.event(1003, 29, 22, StatusCode=121, HWAddress=self.source.hex()),
+                self.event(50067, 4, 21, NetworkHintString=SSID, HWAddress=self.source.hex()),
+            ],
+            events.NCSI_LOG: [
+                self.event(4042, 31, 32, **v4, CapabilityChangeReason=5),
+                self.event(4042, 30, 31, **v4, CapabilityChangeReason=1),
+            ],
+        }
+
+    def read(self, channel, ids, limit, *, timeout):
+        self.assertEqual(timeout, 1)
+        return "<Events>" + "".join(self.channels[channel][:limit]) + "</Events>"
+
+    def match(self, now=None):
+        with patch.object(events, "_event_xml", side_effect=self.read):
+            return events.reauth_renewal_timeout(GUID, now or self.now)
+
+    def test_windows_chain_never_exports_hardware_address_or_identity(self):
+        self.channels[events.NCSI_LOG].insert(0, self.event(4042, 32, 33, InterfaceGuid=OTHER, Capability=2))
+        self.channels[events.DHCP_LOG].insert(0, self.event(1003, 32, 23, StatusCode=121, HWAddress=self.other.hex()))
+        self.assertEqual(self.match(), {"auth_id": 14, "auth_ts": self.now - 29,
+                                        "dhcp_id": 22, "dhcp_ts": self.now - 3,
+                                        "no_address_id": 31, "no_address_ts": self.now - 2})
+
+    def test_no_hint_for_wrong_network_interface_order_or_error(self):
+        for channel, index, old, new in (
+            (events.LOG, 0, SSID, "WHUT-WLAN"),
+            (events.LOG, 0, GUID, OTHER),
+            (events.LOG, 0, "12012", "12013"),
+            (events.LOG, 1, "MSM 启动", "对等方启动"),
+            (events.LOG, 1, "0x2a", "0x9"),
+            (events.LOG, 2, self.source.hex(":"), self.other.hex(":")),
+            (events.LOG, 3, "8001", "8003"),
+            (events.DHCP_LOG, 0, ">121<", ">122<"),
+            (events.DHCP_LOG, 0, self.source.hex(), self.other.hex()),
+            (events.DHCP_LOG, 0, ":29.", ":26."),
+            (events.DHCP_LOG, 1, SSID, "WHUT-WLAN"),
+            (events.NCSI_LOG, 1, GUID, OTHER),
+            (events.NCSI_LOG, 1, 'Family">0', 'Family">1'),
+            (events.NCSI_LOG, 1, 'Reason">1', 'Reason">5'),
+            (events.NCSI_LOG, 0, 'Capability">0', 'Capability">2'),
+        ):
+            with self.subTest(channel=channel, field=old):
+                row = self.channels[channel][index]
+                self.assertIn(old, row)
+                self.channels[channel][index] = row.replace(old, new)
+                self.assertIsNone(self.match())
+                self.channels[channel][index] = row
+
+    def test_rejects_stale_future_or_interrupted_association(self):
+        self.assertIsNone(self.match(self.now + 32))
+        self.assertIsNone(self.match(self.now - 4))
+        for kind in (8000, 8001, 8003, 12011, 12013):
+            with self.subTest(kind=kind):
+                self.channels[events.LOG].insert(0, self.event(kind, 31, 15, InterfaceGuid=GUID, SSID=SSID))
+                self.assertIsNone(self.match())
+                self.channels[events.LOG].pop(0)
+
+    def test_missing_or_unreadable_channels_preserve_normal_schedule(self):
+        for channel in self.channels:
+            with self.subTest(channel=channel), patch.dict(self.channels, {channel: []}):
+                self.assertIsNone(self.match())
+        with patch.object(events, "_event_xml", side_effect=OSError()):
+            self.assertIsNone(events.reauth_renewal_timeout(GUID, self.now))
+        with patch.object(events, "_event_xml", return_value="<malformed>"):
+            self.assertIsNone(events.reauth_renewal_timeout(GUID, self.now))
+
+    def test_real_diagnosis_requires_dhcp_and_8021x_evidence(self):
+        link = wlan.WlanState(available=True, connected=True, onex_enabled=True, ssid=SSID, interface_guid=GUID)
+        for enabled in (False, True):
+            adapter = ipcfg.AdapterInfo(found=True, name="WLAN", if_index=2, dhcp_enabled=enabled)
+            with (patch.object(wlan, "query", return_value=link),
+                  patch.object(ipcfg, "wlan_adapter", return_value=adapter),
+                  patch.object(events, "recent_auth_failure", return_value=None)):
+                sample = diagnose.diagnose(config.DEFAULTS)
+            self.assertEqual(sample.status, NetStatus.NO_IP)
+            self.assertEqual(sample.evidence["dhcp_enabled"], enabled)
+            self.assertTrue(sample.evidence["onex"])
+
+
 class AuthenticationTests(unittest.TestCase):
     def test_only_target_interface_and_ssid_are_returned_without_identity(self):
         fixtures = auth_xml(SSID, OTHER, 5) + auth_xml("Other", GUID, 4) + auth_xml(SSID, GUID, 3)

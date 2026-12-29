@@ -1,32 +1,23 @@
-# CampusNetGuard v1.2.3
+# CampusNetGuard v1.2.4
 
-[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.3) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.2 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.2...v1.2.3)
+[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.4) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.3 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.3...v1.2.4)
 
-## 失联后提前重扫
+## 有条件的 5 秒复查
 
-v1.2.3 兼容 v1.2.2 的配置和已有日志。新安装默认观察，升级不自动授予新的网络操作权限。
+WHUT-1X 可能在 802.1X 重认证成功后仍无法续约地址。v1.2.4 只在同一连接的 Windows 认证事件、DHCP 超时、系统 IPv4 无地址事件与本机诊断一致时，将第二次检查提前至 5 秒后。正常采样默认每 10 秒一次。无需新权限，兼容 v1.2.3 的配置和已有日志。
 
-- 两条校园网都无公网、正在等待下一轮复验时，如果确认原无线关联已经丢失，守护会提前重新搜网。这也覆盖轮换连接失败后丢失原网络的情况。
-- Windows 自动接入无公网网络时，仍需同一网卡的事件与持续离线证据。用户手动选网、网络已恢复或证据不足时保留当前连接。
-- 只剩一条网络可连接时，持续扫描与单网连接冷却分别计时。已经关联并获得 IPv4 的操作不会因为公网复验失败而扣减单网连接失败次数。
-- 暂停后恢复、休眠唤醒和系统时钟回拨后，重新收集连续故障证据。唤醒后立即复查公网 HTTPS。已有修复次数和凭据拒绝保护继续有效。
-- `--status` 增加预计下次扫描时间与单网冷却截止时间。`--report 24` 中的 `link_loss_searches` 可核对失联原因、原定等待时间和实际扫描结果。
+- 当前必须使用 WHUT-1X，已授权与 WHUT-WLAN 双网切换，且故障门槛为 2、正常间隔大于 5 秒。观察模式、凭据拒绝、冷却或证据不足时不加速。
+- 保留两次有效确认、Windows 扫描完成通知及切换前复核。发出切网命令前检查原网是否已取得地址。授权撤销、网络改变或未确认备用网可用时，取消提前切换。
+- 同一故障最多安排一次快速复查。不会因复查而增加重试额度或提前续约。双网均无公网时继续退避轮换，切换后须在同一无线网卡通过公网 HTTPS 复验。
+- 新增 `--report 24` 的 `fast_rechecks`。它记录复查过程。判断是否真的恢复，请查看 `failover_checks` 和 `outage_summary`。匹配事件只在本地进行，快速复查记录不包含账号和硬件地址。
 
-## 网关 ICMP 诊断
+## 升级前须知
 
-默认 Ping 等待上限由 900 毫秒调整为 1000 毫秒，每轮只发送一次。成功和失败均记录等待参数。`gateway_ping.by_timeout_ms` 按已有参数分组统计 11010 错误和提前返回次数，旧样本缺少的参数单列。这个设置与单网连接失败后默认 900 **秒**的冷却时间相互独立。
-
-## 延续的双网能力
-
-- 在同一无线网卡上切换双网。切换前确认原连接仍有故障，切换后绑定目标接口复验公网 HTTPS。能上网的备用网络可以一直使用。
-- 通过 Windows WLAN 通知确认扫描完成。区分未发现、不可连接、超时和系统错误。两个网络都不可见时持续重扫。
-- 两条网络都可见但都无法上网时，采用有上限的指数退避持续轮流复验。保存下次检查时间，避免进程重启后密集尝试。直接重连、DHCP 续约和明确凭据拒绝仍有独立限制。
-- 识别 Windows 自动接入无公网网络的特定情形。手动选网、其他网络可用或事件不足时保持原连接。
-- 本地保存扫描与切换记录及故障报告。WHUT-WLAN 无感认证试验需要先在校方完成设备绑定并单独授权，再等待符合条件的自然事件。
+默认参数下可减少约 5 秒的等待。原网若在提前切换命令发出后才恢复，仍可能发生切换。复查时间不代表完整恢复耗时，实际效果与认证自然过期后的恢复尚待真实事件验证。切换 Wi-Fi 时，已有的远程连接可能中断。
 
 ## 安装和迁移
 
-发行文件包括 [CampusNetGuard-1.2.3-windows-x64.zip](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.3/CampusNetGuard-1.2.3-windows-x64.zip) 和[对应的 SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.3/CampusNetGuard-1.2.3-windows-x64.sha256)。校验后完整解压，无需另装 Python。二进制未签名。
+发行文件包括 [CampusNetGuard-1.2.4-windows-x64.zip](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.4/CampusNetGuard-1.2.4-windows-x64.zip) 和[对应的 SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.4/CampusNetGuard-1.2.4-windows-x64.sha256)。校验后完整解压，无需另装 Python。二进制未签名。
 
 旧版升级时保留旧目录和本机数据备份。先在旧目录卸载任务，默认保留数据。在新目录运行 `.\install.ps1 -ValidateOnly` 预检，再以原用户安装。不要在守护程序运行时覆盖文件，也不要同时注册源码版和打包版。回滚时先卸载新目录的任务，再从原目录安装旧版。
 
@@ -43,7 +34,7 @@ $python = '.\.venv-build\Scripts\python.exe'
 & $python -m pip check
 & $python -B -m unittest discover -s tests -v
 & $python -B tools/build_windows.py
-Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.3-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.4-windows-x64.zip
 ```
 
 打包脚本从上游下载第三方许可文本及 pystray 源码，在临时目录构建，检查版本、托盘模块和 ZIP 完整性，输出 ZIP 与校验文件。详见 [第三方组件说明](THIRD_PARTY_NOTICES.md)。不同构建的文件时间等元数据可能不同，校验文件对应同一次构建。

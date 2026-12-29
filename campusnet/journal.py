@@ -316,6 +316,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
         "wlan_scans": _archived_records(records, cutoff, end, kind="wlan_scan", prefix="wlan-scans",
                                         key="scan_id", timestamp="started_ts"),
         "failover_prechecks": [item for item in records if item["kind"] == "failover_precheck"],
+        "fast_rechecks": [item for item in records if item["kind"] == "fast_recheck"],
         "link_loss_searches": [item for item in records if item["kind"] == "link_loss_search"],
         "failover_checks": switches,
         "native_portal_trials": [item for item in records if item["kind"].startswith("native_portal_trial_")],

@@ -15,8 +15,16 @@ from .diagnose import Diagnosis, NetStatus
 
 log = logging.getLogger("campusnet.guard")
 FAILOVER_RECHECK_SECONDS = 30
+FAST_RECHECK_SECONDS = 5
 HTTPS_BASELINE_SECONDS = 30
 RECENT_FAILOVER_CHECKS = 32
+
+
+@dataclass(frozen=True)
+class _Recheck:
+    proof: dict
+    if_index: int
+    normal_due: float
 
 
 @dataclass
@@ -236,6 +244,7 @@ class Guard:
     def _reset_confirmation(self) -> None:
         """Restart consecutive sampling without granting new repair or authentication attempts."""
         self.fail_streak = 0
+        self._pending_recheck: _Recheck | None = None
         self._unassociated_samples = 0
         self._auto_join_record = None
         self._auto_join_failures = 0
@@ -471,6 +480,56 @@ class Guard:
         self._st.pop("continuous", None)
         journal.record("clock_rollback", self.run_id, offset_s=round(offset, 3))
 
+    def _can_recheck(self, d: Diagnosis, now: float) -> bool:
+        return bool(
+            self.ssid == events.REAUTH_SSID and self._associated_without_ip(d)
+            and d.evidence.get("onex") is True and d.evidence.get("dhcp_enabled") is True
+            and d.evidence.get("if_index") and self.threshold == 2 and self.interval > FAST_RECHECK_SECONDS
+            and policy.PORTAL_SSID in self.failover_scope[:2] and self._failover_allowed()
+            and not self.paused and not self._stop.is_set() and not self.operator_required
+            and not self.rejected_ssids and not self.failover.get("phase")
+            and not self.failover.get("join_after") and now >= self.failover.get("next_check_ts", 0)
+            and now >= self.next_attempt_ts and not self._retry_limit_reached(d)
+        )
+
+    def _same_recheck(self, d: Diagnosis, token: _Recheck, now: float) -> bool:
+        return (self._can_recheck(d, now) and d.evidence["if_index"] == token.if_index
+                and events.reauth_renewal_timeout(self.interface_guid, now) == token.proof)
+
+    def _plan_recheck(self, d: Diagnosis, started: float, now: float, force: bool) -> bool:
+        """Return True only when an extra sample must not advance the normal recovery path."""
+        pending, self._pending_recheck = self._pending_recheck, None
+        if force:
+            return False
+        if pending:
+            if started >= pending.normal_due:
+                return False
+            confirmed = self.fail_streak == 1 and self._same_recheck(d, pending, now)
+            outcome = "confirmed" if confirmed else ("healthy" if d.healthy else "deferred")
+            journal.record("fast_recheck", self.run_id, incident=(self.incident or {}).get("id"),
+                           result=outcome, status=d.status.value)
+            if self.incident and "fast_recheck" in self.incident:
+                self.incident["fast_recheck"].update(result=outcome, checked_ts=now)
+            if confirmed:
+                d.evidence["fast_recheck"] = pending
+            elif not d.healthy:
+                # An early sample of a different fault is not a second confirmation.
+                self._poll_period = max(1.0, pending.normal_due - started)
+                if not self._associated_without_ip(d) or d.evidence.get("if_index") != pending.if_index:
+                    self._reset_confirmation()
+                return not d.evidence.get("auth_credentials_rejected")
+            return False
+
+        if (self.fail_streak or not self._can_recheck(d, now)
+                or (self.incident and (self.incident.get("ssid") != self.ssid or "fast_recheck" in self.incident))):
+            return False
+        proof = events.reauth_renewal_timeout(self.interface_guid, now)
+        if (proof and 0 <= now - proof["no_address_ts"] <= 12
+                and proof["dhcp_ts"] > (self._st.get("last_ok_ts") or 0)):
+            self._pending_recheck = _Recheck(proof, d.evidence["if_index"], started + self.interval)
+            self._poll_period = FAST_RECHECK_SECONDS
+        return False
+
     def _check_connection(self, force: bool) -> None:
         started = time.time()
         self._adjust_deadlines(started)
@@ -510,6 +569,7 @@ class Guard:
         elif self._egress_failures and self._failover_allowed():
             # First confirm the outage at the normal cadence. Rotation has its own backoff.
             self._poll_period = self.interval
+        defer = self._plan_recheck(d, started, now, force)
         self._st.update(
             total_checks=int(self._st.get("total_checks", 0)) + 1,
             last_status=d.status.value, last_sample_ts=now, mode=mode, last_interface=d.interface_name,
@@ -531,6 +591,10 @@ class Guard:
                 journal.archive("resources", self._st["resources"])
             except OSError:
                 log.warning("本次资源采样或归档失败，继续网络检测")
+        if defer:
+            self._st["consecutive_failures"] = self.fail_streak
+            self._save()
+            return
         if d.healthy:
             self._finish_observed(d, now)
             self._save()
@@ -552,6 +616,10 @@ class Guard:
 
         if self.incident_ts is None:
             self._begin_incident(d, previous, now)
+        if self._pending_recheck and self.incident:
+            detail = dict(self._pending_recheck.proof, scheduled_ts=now, delay_s=FAST_RECHECK_SECONDS)
+            self.incident["fast_recheck"] = detail
+            journal.record("fast_recheck", self.run_id, incident=self.incident["id"], result="scheduled", **detail)
         self.fail_streak += 1
         if self.enforce_policy and d.evidence.get("auth_credentials_rejected"):
             if self.failover_scope:
@@ -712,6 +780,7 @@ class Guard:
 
     def _switch_and_verify(
         self, source: str, target: str, scan: wlan.ScanResult, auto_join: Diagnosis | None = None,
+        *, no_ip_if_index: int | None = None,
     ) -> tuple[Diagnosis, str]:
         start = time.time()
         dispatch_ts = None
@@ -741,6 +810,7 @@ class Guard:
                 target, timeout=12, interface_guid=self.interface_guid, scan=scan,
                 switch_from=(source,) if source else (),
                 confirm_source=(lambda: self._still_offline(auto_join)) if auto_join else None,
+                no_ip_if_index=no_ip_if_index,
                 permit_switch=permit_switch,
             )
             self.last_beat = power.awake_seconds()
@@ -881,6 +951,14 @@ class Guard:
             scan = self._scan_targets(d)
             if self.paused or self._stop.is_set() or not self._failover_allowed():
                 return None
+            fast = d.evidence.get("fast_recheck")
+            if fast and (scan.interface_guid != self.interface_guid or scan.status != "complete"
+                         or not scan.can_connect(policy.PORTAL_SSID)):
+                # An extra check cannot bring forward DHCP repair or spend a retry.
+                self._poll_period = max(1.0, fast.normal_due - self._st["last_sample_ts"])
+                journal.record("fast_recheck", self.run_id, incident=(self.incident or {}).get("id"),
+                               result="backup_unconfirmed")
+                return None
             if scan.status != "complete" or scan.interface_guid != self.interface_guid:
                 self._await_visibility(d, unconfirmed=True)
                 return d if scan.interface_guid == self.interface_guid and self._associated_without_ip(d) else None
@@ -899,6 +977,10 @@ class Guard:
                                 (NetStatus.UNKNOWN, NetStatus.WRONG_SSID, NetStatus.OFF_TARGET)
                                 and (confirmed.status == d.status or confirmed.evidence.get("https_ok") is False
                                      or (confirmed.status is NetStatus.NO_IP and not confirmed.ipv4)))
+                if fast and still_failed:
+                    still_failed = self._same_recheck(confirmed, fast, time.time())
+                    if not still_failed:
+                        self._poll_period = max(1.0, fast.normal_due - self._st["last_sample_ts"])
                 journal.record("failover_precheck", self.run_id, scan_id=scan.scan_id, initial=d.status.value,
                                confirmed=confirmed.status.value, same_link=same_link,
                                gw=confirmed.gateway_ok, gateway_ping=confirmed.evidence.get("gateway_ping"),
@@ -909,7 +991,7 @@ class Guard:
                 if not same_link or not still_failed:
                     return None
                 d = confirmed
-            return self._use_scan(d, scan)
+            return self._use_scan(d, scan, fast=fast)
         except Exception:
             # An interrupted last leg must never leave the live worker parked in "done".
             self._await_visibility(d, interrupted=True)
@@ -936,7 +1018,7 @@ class Guard:
                 # One fresh opportunity after an AP disappears and comes back.
                 self.failover["join_after"][ssid] = 0
 
-    def _use_scan(self, d: Diagnosis, scan: wlan.ScanResult) -> Diagnosis | None:
+    def _use_scan(self, d: Diagnosis, scan: wlan.ScanResult, *, fast: _Recheck | None = None) -> Diagnosis | None:
         pair = self.failover_scope[:2]
         source = self.ssid
         alternate = next(ssid for ssid in pair if ssid != source)
@@ -1012,7 +1094,9 @@ class Guard:
                 phase = "alternate" if index == 0 and len(candidates) > 1 else "done"
                 self.failover.update(from_ssid=candidates[-1], phase=phase)
             self._save()
-            checked, action = self._switch_and_verify(previous, target, scan, auto_join)
+            checked, action = self._switch_and_verify(
+                previous, target, scan, auto_join, no_ip_if_index=fast.if_index if fast and index == 0 else None,
+            )
             if checked.interface_guid != self.interface_guid or checked.status is NetStatus.UNKNOWN:
                 self._await_visibility(d, interrupted=True)
                 return None

@@ -47,6 +47,7 @@ def reconnect(
     permit_switch: Callable[[], bool] | None = None, reassociate: bool = False,
     confirm_source: Callable[[], bool] | None = None,
     scan: wlan.ScanResult | None = None,
+    no_ip_if_index: int | None = None,
 ) -> RemedyResult:
     """仅在目标 SSID 对选定网卡可见时操作该网卡。"""
     start = time.monotonic()
@@ -86,6 +87,11 @@ def reconnect(
         return RemedyResult(False, "reconnect", "无线网卡在查询期间发生变化，跳过重连", reason="source_changed")
     if confirm_source is not None and not state.connected:
         return RemedyResult(False, "reconnect", "自动连接已结束，跳过本次切换", reason="source_changed")
+    if no_ip_if_index is not None and (
+        not state.connected or not state.onex_enabled or current.if_index != no_ip_if_index
+        or not current.dhcp_enabled or current.ipv4
+    ):
+        return RemedyResult(False, "reconnect", "复查后原网已取得地址或状态已改变", reason="source_changed")
     if switch_from is not None:
         if state.connected and state.ssid == ssid and not reassociate:
             return RemedyResult(True, "reconnect", f"{adapter.name} 已关联 {ssid}", reason="already_associated")

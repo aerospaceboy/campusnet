@@ -13,6 +13,8 @@ from .util import run_hidden
 
 LOG = "Microsoft-Windows-WLAN-AutoConfig/Operational"
 NCSI_LOG = "Microsoft-Windows-NCSI/Operational"
+DHCP_LOG = "Microsoft-Windows-Dhcp-Client/Admin"
+REAUTH_SSID = "WHUT-1X"
 log = logging.getLogger("campusnet.events")
 AUTH_EVENTS = (12012, 12013)
 AUDIT_EVENTS = (8000, 8001, 8002, 8003, 12011, 12012, 12013, 12014)
@@ -44,22 +46,18 @@ def _number(value: str) -> int | None:
         return None
 
 
-def _interface_records(text: str, interface_guid: str):
+def _records(text: str):
     if not text.strip():
         return
     text = text.lstrip("\ufeff").strip()
     if not text.startswith("<Events"):
         text = f"<Events>{text}</Events>"
     root = ET.fromstring(text)
-    expected = interface_guid.strip("{}").casefold()
     for item in root:
         fields = {
             el.attrib.get("Name"): el.text or ""
             for el in item.findall("e:EventData/e:Data", _XML_NS)
         }
-        current = fields.get("DeviceGuid", fields.get("InterfaceGuid", "")).strip("{}").casefold()
-        if not expected or current != expected:
-            continue
         system = item.find("e:System", _XML_NS)
         if system is None:
             continue
@@ -74,6 +72,15 @@ def _interface_records(text: str, interface_guid: str):
         except (ValueError, KeyError):
             continue
         yield event_id, timestamp, record_id, fields
+
+
+def _interface_records(text: str, interface_guid: str):
+    expected = interface_guid.strip("{}").casefold()
+    for row in _records(text):
+        fields = row[3]
+        current = fields.get("DeviceGuid", fields.get("InterfaceGuid", "")).strip("{}").casefold()
+        if expected and current == expected:
+            yield row
 
 
 def _parse(text: str, ssid: str, interface_guid: str) -> list[WlanEvent]:
@@ -92,11 +99,11 @@ def _parse(text: str, ssid: str, interface_guid: str) -> list[WlanEvent]:
     return sorted(result, key=lambda event: (event.timestamp, event.record_id), reverse=True)
 
 
-def _event_xml(channel: str, ids: tuple[int, ...], limit: int) -> str:
+def _event_xml(channel: str, ids: tuple[int, ...], limit: int, *, timeout: int = 5) -> str:
     selector = " or ".join(f"EventID={event_id}" for event_id in ids)
     return run_hidden(
         ["wevtutil", "qe", channel, f"/q:*[System[({selector})]]", f"/c:{limit}", "/rd:true", "/f:xml", "/e:Events"],
-        timeout=5, check=True,
+        timeout=timeout, check=True,
     )
 
 
@@ -109,6 +116,71 @@ def query(ssid: str, interface_guid: str, ids: tuple[int, ...] = AUTH_EVENTS, *,
     except (OSError, subprocess.SubprocessError, ET.ParseError) as exc:
         log.debug("WLAN 事件查询不可用（%s）", type(exc).__name__)
         return None
+
+
+def _local_address(value: str) -> str:
+    """Used only in memory to join DHCP events (which lack a GUID) to the WLAN."""
+    value = value.replace(":", "").replace("-", "").casefold()
+    return value if re.fullmatch("[0-9a-f]{12}", value) and value not in ("0" * 12, "f" * 12) else ""
+
+
+def _msm_success(guid: str, now: float) -> tuple[float, int, str] | None:
+    rows = list(_interface_records(_event_xml(LOG, AUDIT_EVENTS, 64, timeout=1), guid))
+    # Reverse event order. An initial join, new attempt, disconnect or rejection invalidates the chain.
+    if [r[0] for r in rows[:3]] != [12012, 12014, 12011]:
+        return None
+    success, restart, start = rows[:3]
+    link = next((r for r in rows[3:] if r[0] in (8000, 8001, 8002, 8003)), None)
+    if (not link or link[0] != 8001 or not link[1] <= start[1] <= restart[1] <= success[1]
+            or not link[2] < start[2] < restart[2] < success[2] or not 0 <= now - success[1] <= 60
+            or restart[3].get("RestartReason", "").strip().casefold() not in
+            ("msm 启动", "msm initiated", "initiated by msm")):
+        return None
+    connection = link[3].get("ConnectionId")
+    if not connection or any(r[3].get("SSID") != REAUTH_SSID or r[3].get("ConnectionId") != connection
+                             for r in (link, start, restart, success)):
+        return None
+    address = _local_address(success[3].get("LocalMac", ""))
+    if not address or any(_local_address(r[3].get("LocalMac", "")) != address for r in (start, restart)):
+        return None
+    return success[1], success[2], address
+
+
+def reauth_renewal_timeout(guid: str, now: float) -> dict | None:
+    """Correlate one live WHUT-1X reauthentication, DHCP timeout and IPv4 loss.
+
+    This is an optional scheduling hint. Never return raw XML, identity or hardware addresses.
+    """
+    if not guid:
+        return None
+    try:
+        auth = _msm_success(guid, now)
+        if not auth:
+            return None
+        auth_ts, auth_id, address = auth
+        dhcp = _records(_event_xml(DHCP_LOG, (1003, 50067), 32, timeout=1))
+        recent = [r for r in dhcp if _local_address(r[3].get("HWAddress", "")) == address]
+        if [r[0] for r in recent[:2]] != [1003, 50067]:
+            return None
+        failed, network = recent[:2]
+        if (network[3].get("NetworkHintString") != REAUTH_SSID or network[2] >= failed[2]
+                or _number(failed[3].get("StatusCode", "")) != 121
+                or not auth_ts <= network[1] <= failed[1] <= now):
+            return None
+        # NoAddress (1) can be followed by failed active probes (5). New connectivity
+        # on either family cancels the hint, even if a previous NoAddress is still recent.
+        ncsi = _event_xml(NCSI_LOG, (4042,), 96, timeout=1)
+        for _, ts, record_id, fields in _interface_records(ncsi, guid):
+            if not failed[1] <= ts <= now or fields.get("Capability") != "0":
+                return None
+            if fields.get("Family") == "0" and fields.get("CapabilityChangeReason") == "1":
+                if ts - failed[1] <= 3:
+                    return {"auth_id": auth_id, "auth_ts": auth_ts, "dhcp_id": failed[2],
+                            "dhcp_ts": failed[1], "no_address_id": record_id, "no_address_ts": ts}
+                return None
+    except (OSError, subprocess.SubprocessError, ET.ParseError, ValueError, OverflowError) as exc:
+        log.debug("快速复查所需事件不可用（%s）", type(exc).__name__)
+    return None
 
 
 def _automatic_profile(fields: dict, ssid: str) -> bool:
