@@ -8,6 +8,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 
+from . import __version__
 from . import config as config_mod
 from . import diagnose, events, journal, metrics, policy, power, remedy, state, wlan
 from .diagnose import Diagnosis, NetStatus
@@ -72,6 +73,7 @@ class Guard:
         self._poll_period = self.interval
         self._st = state.load()
         self._st["pid"] = os.getpid()
+        self._st["worker_version"] = __version__
         self._st.pop("in_repair", None)
         self._st.pop("offline_auto_join", None)
         self._last_auth_cache = None
@@ -158,6 +160,14 @@ class Guard:
             return False
         return self.auto_enabled and (
             not self.enforce_policy or policy.permits(self.ssid, diagnosis.interface_guid, diagnosis.status.value)
+        )
+
+    def _associated_without_ip(self, d: Diagnosis) -> bool:
+        """A failed scan cannot authorize a switch, but a known association can still renew DHCP."""
+        return bool(
+            self.enforce_policy and d.status is NetStatus.NO_IP and not d.ipv4
+            and d.ssid == self.ssid and d.interface_guid == self.interface_guid and self.interface_guid
+            and not d.evidence.get("auth_credentials_rejected") and self.ssid not in self.rejected_ssids
         )
 
     def _retry_limit_reached(self, d: Diagnosis) -> bool:
@@ -309,6 +319,9 @@ class Guard:
             self.incident["ended_ts"] = time.time()
             elapsed = self.incident["ended_ts"] - self.incident["started_ts"] + self.incident.get("clock_rollback_s", 0)
             self.incident["duration_s"] = round(max(0, elapsed), 3)
+            self.incident["outcome"] = journal.incident_outcome(self.incident)
+            if verified is True:
+                self.incident.pop("attention", None)
         if finished or refresh_events or "windows_wlan_events" not in self.incident:
             observed = events.query(self.incident.get("ssid", self.ssid), self.incident["interface_guid"],
                                     events.AUDIT_EVENTS, limit=200)
@@ -316,6 +329,14 @@ class Guard:
                 self.incident["windows_wlan_events"] = [
                     asdict(item) for item in observed if item.timestamp >= self.incident["started_ts"] - 300
                 ]
+            if (finished and verified is True and d.interface_guid == self.incident["interface_guid"]
+                    and d.ssid in self.failover_scope[:2] and d.ssid != self.incident.get("ssid")):
+                target_events = events.query(d.ssid, d.interface_guid, events.AUDIT_EVENTS, limit=200)
+                self.incident["recovery_wlan_events"] = {
+                    "ssid": d.ssid, "available": target_events is not None,
+                    "events": [asdict(item) for item in target_events or []
+                               if self.incident["started_ts"] <= item.timestamp <= self.incident["ended_ts"]],
+                }
         if self.enforce_policy:
             try:
                 journal.incident_file(self.incident)
@@ -364,6 +385,8 @@ class Guard:
 
     def _clear_outage(self) -> None:
         self.fail_streak = self.attempt = 0
+        self._egress_failures = 0
+        self._poll_period = self.interval
         self.fault_attempts.clear()
         self.failover.clear()
         self._auto_join_record = None
@@ -377,7 +400,8 @@ class Guard:
 
     def _run(self) -> None:
         mode = self._mode()
-        journal.record("start", self.run_id, mode=mode, pid=self._st.get("pid"), scan_confirmation="wlan_acm",
+        journal.record("start", self.run_id, version=__version__, mode=mode, pid=self._st.get("pid"),
+                       scan_confirmation="wlan_acm",
                        https_interval_s=HTTPS_BASELINE_SECONDS, single_join_cooldown_s=self.cooldown,
                        failover_rechecks="backoff" if self._failover_allowed() else "disabled")
         last_sleep = power.sleep_seconds()
@@ -459,11 +483,17 @@ class Guard:
         self.last_diag = d
         mode = self._mode()
         self._history(mode, d.status.value, now)
+        if d.interface_guid and d.interface_guid != self.retry_guid:
+            self._clear_outage()
+            self.retry_guid = d.interface_guid
         self._egress_failures = self._egress_failures + 1 if d.status is NetStatus.UPSTREAM_DOWN else 0
         egress_delay = min(120, self.interval * (2 ** min(4, self._egress_failures)))
         self._poll_period = max(self.interval, egress_delay)
         if self.failover.get("phase") in ("await_visibility", "recheck"):
             self._poll_period = min(self._poll_period, self.interval, FAILOVER_RECHECK_SECONDS)
+        elif self._egress_failures and self._failover_allowed():
+            # First confirm the outage at the normal cadence. Rotation has its own backoff.
+            self._poll_period = self.interval
         self._st.update(
             total_checks=int(self._st.get("total_checks", 0)) + 1,
             last_status=d.status.value, last_sample_ts=now, mode=mode, last_interface=d.interface_name,
@@ -475,9 +505,6 @@ class Guard:
             other_association=bool(d.ssid and d.ssid != self.ssid and d.ssid not in self.failover_scope[:2]),
             gw=d.gateway_ok, dns=d.dns_ok, tcp=d.internet_ok, tcp_ms=d.latency_ms,
         )
-        if d.interface_guid and d.interface_guid != self.retry_guid:
-            self._clear_outage()
-            self.retry_guid = d.interface_guid
         if now - self._auth_read_at >= 300:
             self._refresh_auth_time(d.interface_guid)
         if self.enforce_policy and now - self._resource_read_at >= 300:
@@ -531,17 +558,20 @@ class Guard:
             d = self._try_failover(d)
             if d is None or d.healthy or not d.ssid:
                 return
-        elif can_failover and (phase not in ("await_visibility", "recheck") or not d.ssid
-                               or self.failover.get("scan_pending") or self.failover.get("waiting_for_either")):
+        elif can_failover and (phase not in ("await_visibility", "recheck") or not d.ssid):
             return
-        if should_check and self._try_portal_recovery(d):
+        awaiting_scan = can_failover and (self.failover.get("scan_pending") or self.failover.get("waiting_for_either"))
+        if awaiting_scan and not self._associated_without_ip(d):
+            return
+        if should_check and not awaiting_scan and self._try_portal_recovery(d):
             return
         if (not self._allowed(d) or self.paused or self.operator_required
                 or now < self.next_attempt_ts or self._retry_limit_reached(d)):
             return
         if should_check:
             confirmed = self._read_network(self.ssid)
-            if confirmed.interface_guid == d.interface_guid and confirmed.status is d.status:
+            if (confirmed.interface_guid == d.interface_guid and confirmed.ssid == d.ssid
+                    and confirmed.status is d.status and (not awaiting_scan or self._associated_without_ip(confirmed))):
                 self._remediate(confirmed)
 
     def _begin_incident(self, d: Diagnosis, previous: Diagnosis | None, now: float) -> None:
@@ -566,7 +596,8 @@ class Guard:
         since = self._st.get("last_ok_ts") or self._st.get("first_run_ts")
         if not since:
             return None
-        return events.offline_auto_join(d.ssid, self.interface_guid, tuple(self.failover_scope[:2]), since)
+        return events.offline_auto_join(d.ssid, self.interface_guid, tuple(self.failover_scope[:2]), since,
+                                        failed_join=self.failover.get("confirmed_join_failure"))
 
     def _check_auto_join(self, d: Diagnosis, previous: Diagnosis | None, now: float) -> None:
         """Resume an interrupted campus outage only after a proven, offline Windows auto-join."""
@@ -640,6 +671,15 @@ class Guard:
         self, source: str, target: str, scan: wlan.ScanResult, auto_join: Diagnosis | None = None,
     ) -> tuple[Diagnosis, str]:
         start = time.time()
+        dispatch_ts = None
+
+        def permit_switch() -> bool:
+            nonlocal dispatch_ts
+            if self.paused or self._stop.is_set() or not self._failover_allowed():
+                return False
+            dispatch_ts = time.time()
+            return True
+
         recent = events.recent_auth_failure(target, self.interface_guid)
         if recent and recent.credentials_rejected:
             self.rejected_ssids.add(target)
@@ -657,7 +697,7 @@ class Guard:
                 target, timeout=12, interface_guid=self.interface_guid, scan=scan,
                 switch_from=(source,) if source else (),
                 confirm_source=(lambda: self._still_offline(auto_join)) if auto_join else None,
-                permit_switch=lambda: self._failover_allowed() and not self.paused and not self._stop.is_set(),
+                permit_switch=permit_switch,
             )
             self.last_beat = power.awake_seconds()
             action = result.reason or ("connected" if result.ok else "connect_failed")
@@ -667,6 +707,7 @@ class Guard:
                     self.failover.get("join_after", {}).pop(target, None)
             elif attempts[target] >= self.max_attempts:
                 self.failover.setdefault("join_after", {})[target] = time.time() + self.cooldown
+        command_end = time.time()
         checked = self._diagnose_target(target)
         if action == "connected" and checked.status is NetStatus.UNKNOWN and not self._stop.wait(2):
             # IP assignment can change while Windows finishes associating. Discard that sample.
@@ -688,6 +729,16 @@ class Guard:
             audit["from_ssid"] = None
             audit["auto_join_record"] = auto_join.evidence["offline_auto_join"]
             audit["managed_origin"] = self.ssid
+            if (action == "connect_failed" and dispatch_ts is not None and checked.ssid == auto_join.ssid
+                    and checked.interface_guid == self.interface_guid and checked.status in
+                    (NetStatus.OFF_TARGET, NetStatus.WRONG_SSID)):
+                proof = events.confirm_failed_join(
+                    self.interface_guid, auto_join.ssid, target, audit["auto_join_record"],
+                    dispatch_ts, command_end, self.failover.get("confirmed_join_failure"),
+                )
+                if proof:
+                    self.failover["confirmed_join_failure"] = proof
+                    audit["failed_connection_record"] = proof["failed_id"]
         journal.record("failover_check", self.run_id, **audit)
         try:
             journal.archive("failover-checks", {"kind": "failover_check", "run": self.run_id, **audit})
@@ -775,7 +826,7 @@ class Guard:
                 return None
             if scan.status != "complete" or scan.interface_guid != self.interface_guid:
                 self._await_visibility(d, unconfirmed=True)
-                return None
+                return d if scan.interface_guid == self.interface_guid and self._associated_without_ip(d) else None
             link = wlan.query(self.ssid, self.interface_guid)
             if (link.error or not link.available or link.interface_guid != d.interface_guid
                     or link.connected != bool(d.ssid) or link.ssid != d.ssid):
@@ -872,7 +923,7 @@ class Guard:
             self._await_visibility(d, interrupted=bool(available))
             if available:
                 self._alert("connection_limit", "连接暂未成功，继续扫描两条网，冷却到期后再试可见网络。", d)
-            return None
+            return d if self._associated_without_ip(d) else None
         self.failover.pop("waiting_for_either", None)
         if not searching and candidates[0] == d.ssid:
             self._await_visibility(d)
@@ -1092,11 +1143,23 @@ class Guard:
                 self.last_beat = power.awake_seconds()
                 checked = self._read_network(self.ssid)
                 self.last_diag = checked
+                if self.enforce_policy:
+                    self._st["last_status"] = checked.status.value
+                    self._st["last_sample_ts"] = time.time()
                 if checked.healthy:
-                    verified = checked.interface_guid == d.interface_guid and (
-                        checked.evidence.get("https_ok") is True or self._verify_public(checked, d.interface_guid)
-                    )
-                    checked.evidence["https_ok"] = verified
+                    if self.enforce_policy:
+                        if checked.interface_guid != d.interface_guid or checked.ssid != self.ssid:
+                            checked.status = NetStatus.UNKNOWN
+                            checked.detail = "修复后的无线接口或网络已变化"
+                        else:
+                            verified = (checked.evidence.get("https_ok") is True
+                                        or diagnose.diagnose_https(checked, self.ssid) is True)
+                            self._st["last_https"] = {"time": time.time(), "verified": checked.evidence.get("https_ok"),
+                                                     "ssid": self.ssid}
+                        self._st["last_status"] = checked.status.value
+                    else:
+                        verified = self._verify_public(checked, d.interface_guid)
+                        checked.evidence["https_ok"] = verified
                     break
                 if checked.interface_guid != d.interface_guid or checked.status in (NetStatus.OFF_TARGET, NetStatus.UNKNOWN):
                     break
@@ -1122,6 +1185,8 @@ class Guard:
                 outage_s=round(finished - self.incident_ts, 3) if self.incident_ts is not None else None,
             )
             if verified:
+                self._st.update(last_status=checked.status.value, last_sample_ts=finished,
+                                last_https={"time": finished, "verified": True, "ssid": self.ssid})
                 if self.incident:
                     self.incident["actions"].append({"time": start, "actions": performed, "verified": True,
                                                      "duration_s": round(finished - start, 3), "result_id": attempt_id})
@@ -1186,15 +1251,26 @@ class Guard:
 
     def _exec(self, action: str, interface_guid: str) -> bool | None:
         """Return None if the final interface/policy checks prevented the command."""
+        ssid = self.ssid
+
+        def still_allowed() -> bool:
+            fault = NetStatus.WIFI_DISCONNECTED if action == "reconnect" else NetStatus.NO_IP
+            return bool(
+                self.auto_enabled and not self.paused and not self._stop.is_set()
+                and not self.operator_required and self.ssid == ssid and ssid not in self.rejected_ssids
+                and policy.permits(ssid, interface_guid, fault.value)
+            )
+
+        permit = still_allowed if self.enforce_policy else None
         try:
             if action == "reconnect":
                 result = remedy.reconnect(
-                    self.ssid, interface_guid=interface_guid, allow_switch=self.cfg.get("enforce_ssid", True),
-                    only_disconnected=self.enforce_policy,
+                    ssid, interface_guid=interface_guid, allow_switch=self.cfg.get("enforce_ssid", True),
+                    only_disconnected=self.enforce_policy, permit_switch=permit,
                 )
             elif action == "renew_ip":
                 result = remedy.renew_ip(
-                    self.ssid, interface_guid=interface_guid, only_without_ipv4=self.enforce_policy,
+                    ssid, interface_guid=interface_guid, only_without_ipv4=self.enforce_policy, permit_renew=permit,
                 )
             else:
                 raise ValueError(f"未知修复动作 {action}")

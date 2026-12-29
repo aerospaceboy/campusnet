@@ -4,9 +4,11 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import math
 import time
 
 from pathlib import Path
+from typing import NamedTuple
 from . import paths
 from .util import atomic_write_json
 
@@ -23,6 +25,105 @@ def observation_gap(previous: float, current: float, interval: float) -> bool:
     return current < previous or current - previous > max(30, 2 * interval)
 
 
+class _Sample(NamedTuple):
+    time: float
+    run: str
+    interval: float
+    paused: bool
+    segment_start: float | None
+
+
+def incident_outcome(incident: dict) -> str:
+    """Attribute recovery only to a verified action that matches a completed outage."""
+    if incident.get("ended_ts") is None:
+        return "open"
+    latest = incident.get("latest") or {}
+    if latest.get("public_https") is not True:
+        return "unverified"
+    target = latest.get("ssid")
+    for key in ("native_portal_recovery", "native_portal_trial"):
+        attempt = incident.get(key) or {}
+        if (target and attempt.get("ssid") == target and attempt.get("verified") is True
+                and attempt.get("association_ok") is True):
+            return "native_portal"
+    if any(row.get("verified") is True and row.get("actions") for row in incident.get("actions", [])):
+        return "direct"
+    if target and any(
+        row.get("action") == "connected" and row.get("verified") is True and row.get("target_ssid") == target
+        for row in incident.get("failover_checks", [])
+    ):
+        return "failover"
+    return "observed"
+
+
+def _outage_evidence(cutoff: float, end: float) -> tuple[dict, list[dict]]:
+    """Count by outage start, but recover checks by their own timestamps across window boundaries."""
+    outcomes = collections.Counter()
+    durations = []
+    checks = []
+    direct_actions = 0
+    unreadable = 0
+    for path in Path(paths.data_dir(), "evidence", "incidents").glob("*.json"):
+        try:
+            incident = json.loads(path.read_text(encoding="utf-8-sig"))
+            for row in incident.get("failover_checks", []):
+                if (isinstance(row, dict) and isinstance(row.get("action"), str)
+                        and cutoff <= row["time"] <= end):
+                    checks.append(row)
+            if not cutoff <= incident["started_ts"] <= end:
+                continue
+            outcome = incident_outcome(incident) if (incident.get("ended_ts") or 0) <= end else "open"
+            direct_actions += sum(bool(row.get("actions")) for row in incident.get("actions", []))
+            outcomes[outcome] += 1
+            duration = incident.get("duration_s")
+            if (outcome in ("failover", "direct", "native_portal") and type(duration) in (int, float)
+                    and 0 <= duration < math.inf):
+                durations.append(duration)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            unreadable += 1
+    return {
+        "started": sum(outcomes.values()), "outcomes": dict(outcomes),
+        "automatic_verified": sum(outcomes[key] for key in ("failover", "direct", "native_portal")),
+        "automatic_duration_samples": len(durations),
+        "automatic_within_60s": sum(value <= 60 for value in durations),
+        "automatic_min_s": min(durations, default=None), "automatic_max_s": max(durations, default=None),
+        "direct_actions_recorded": direct_actions, "unreadable_files": unreadable,
+    }, checks
+
+
+def _restore_checks(switches: list[dict], saved: list[dict]) -> int:
+    def identity(row: dict) -> tuple:
+        # Releases before check_id stored the same start timestamp in both files.
+        if row.get("check_id"):
+            return ("id", str(row["check_id"]))
+        return ("legacy", row["time"], str(row.get("target_ssid")), str(row.get("action")))
+
+    known = {identity(row) for row in switches}
+    restored = 0
+    for row in saved:
+        key = identity(row)
+        if key not in known:
+            switches.append({**row, "kind": "failover_check", "evidence_source": "incident_file"})
+            known.add(key)
+            restored += 1
+    if restored:
+        switches.sort(key=lambda item: item["time"])
+    return restored
+
+
+def _failover_summary(checks: list[dict]) -> dict:
+    attempts = [row for row in checks if row.get("action") in ("connected", "connect_failed")]
+    verified = sum(row.get("action") == "connected" and row.get("verified") is True for row in attempts)
+    skipped = collections.Counter(
+        row.get("action") or "unknown" for row in checks if row.get("action") not in ("connected", "connect_failed")
+    )
+    return {
+        "checks": len(checks), "attempts": len(attempts), "verified_successes": verified,
+        "verified_success_rate": verified / len(attempts) if attempts else None,
+        "skipped_by_reason": dict(skipped),
+    }
+
+
 def _archived_records(
     records: list[dict], cutoff: float, end: float, *, kind: str, prefix: str, key: str, timestamp: str,
 ) -> list[dict]:
@@ -32,7 +133,7 @@ def _archived_records(
         try:
             if path.stat().st_mtime < cutoff:
                 continue
-            with path.open(encoding="utf-8") as stream:
+            with path.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
                     try:
                         item = json.loads(line)
@@ -58,25 +159,42 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
     end = time.time()
     cutoff = end - hours * 3600
     records = []
+    samples = []
+    modes = collections.Counter()
+    statuses = collections.Counter()
+    runs = {}
     for path in Path(paths.data_dir(), "logs").glob("guard.log*"):
         try:
-            with path.open(encoding="utf-8") as stream:
+            # The mtime of an open Windows log may lag its final record.
+            if path.name != "guard.log" and path.stat().st_mtime < cutoff:
+                continue
+            with path.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
                     _, marker, payload = line.partition(_MARKER)
                     if marker:
                         try:
                             item = json.loads(payload)
-                            if cutoff <= item["time"] <= end:
+                            if not cutoff <= item["time"] <= end:
+                                continue
+                            if item["kind"] == "sample":
+                                mode, status, run = item["mode"], item["status"], item["run"]
+                                if sample_mode is not None and mode != sample_mode:
+                                    continue
+                                if not all(isinstance(value, str) for value in (mode, status, run)):
+                                    continue
+                                interval = float(item.get("interval_s", 10))
+                                samples.append(_Sample(item["time"], runs.setdefault(run, run), interval,
+                                                       bool(item.get("paused")), item.get("segment_start")))
+                                modes[mode] += 1
+                                statuses[status] += 1
+                            elif isinstance(item["kind"], str) and item["kind"] != "https_baseline":
                                 records.append(item)
                         except (ValueError, KeyError, TypeError):
                             continue
         except OSError:
             continue
     records.sort(key=lambda item: item["time"])
-    samples = [
-        item for item in records if item["kind"] == "sample"
-        and (sample_mode is None or item["mode"] == sample_mode)
-    ]
+    samples.sort(key=lambda item: item.time)
     skipped = {item["id"] for item in records if item["kind"] == "attempt_skipped"}
     attempts = [item for item in records if item["kind"] == "attempt" and item["id"] not in skipped]
     completed = {item["id"]: item for item in records if item["kind"] == "result"}
@@ -91,28 +209,34 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
     resumes = collections.deque(item["time"] for item in records if item["kind"] == "resume")
     for sample in samples:
         if previous:
-            max_gap = max(max_gap, sample["time"] - previous["time"])
+            max_gap = max(max_gap, sample.time - previous.time)
         resumed = False
-        while resumes and resumes[0] <= sample["time"]:
+        while resumes and resumes[0] <= sample.time:
             resumed = True
             resumes.popleft()
         if (
-            resumed or previous is None or previous["run"] != sample["run"] or previous.get("paused") or sample.get("paused")
-            or observation_gap(previous["time"], sample["time"], previous.get("interval_s", 10))
-            or sample.get("segment_start") != previous.get("segment_start")
+            resumed or previous is None or previous.run != sample.run or previous.paused or sample.paused
+            or observation_gap(previous.time, sample.time, previous.interval)
+            or sample.segment_start != previous.segment_start
         ):
-            segment = sample["time"]
-        longest = max(longest, sample["time"] - segment)
+            segment = sample.time
+        longest = max(longest, sample.time - segment)
         previous = sample
+    switches = _archived_records(records, cutoff, end, kind="failover_check", prefix="failover-checks",
+                                 key="check_id", timestamp="time")
+    outages, saved_checks = _outage_evidence(cutoff, end)
+    restored = _restore_checks(switches, saved_checks)
     return {
         "window_hours": hours,
         "sample_mode": sample_mode,
         "samples": len(samples),
-        "modes": dict(collections.Counter(item["mode"] for item in samples)),
-        "status_counts": dict(collections.Counter(item["status"] for item in samples)),
-        "first_sample_ts": samples[0]["time"] if samples else None,
-        "last_sample_ts": samples[-1]["time"] if samples else None,
-        "latest_run": samples[-1]["run"] if samples else None,
+        "modes": dict(modes),
+        "status_counts": dict(statuses),
+        "failover_summary": {**_failover_summary(switches), "restored_from_incidents": restored},
+        "outage_summary": outages,
+        "first_sample_ts": samples[0].time if samples else None,
+        "last_sample_ts": samples[-1].time if samples else None,
+        "latest_run": samples[-1].run if samples else None,
         "longest_continuous_hours": round(longest / 3600, 4),
         "longest_continuous_seconds": longest,
         "max_sample_gap_s": round(max_gap, 2),
@@ -132,8 +256,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
         "wlan_scans": _archived_records(records, cutoff, end, kind="wlan_scan", prefix="wlan-scans",
                                         key="scan_id", timestamp="started_ts"),
         "failover_prechecks": [item for item in records if item["kind"] == "failover_precheck"],
-        "failover_checks": _archived_records(records, cutoff, end, kind="failover_check", prefix="failover-checks",
-                                             key="check_id", timestamp="time"),
+        "failover_checks": switches,
         "native_portal_trials": [item for item in records if item["kind"].startswith("native_portal_trial_")],
         "native_portal_recoveries": [item for item in records if item["kind"].startswith("native_portal_recovery_")],
     }

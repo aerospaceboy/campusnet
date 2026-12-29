@@ -11,7 +11,10 @@ import socket
 import ssl
 import struct
 import time
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass
+from typing import TypeVar
 from ctypes import wintypes
 
 _IP_UNICAST_IF = 31  # Windows ws2ipdef.h；接口索引使用网络字节序
@@ -19,6 +22,11 @@ _HTTPS_TARGETS = (
     ("223.5.5.5", "dns.alidns.com", "/resolve"),
     ("1.12.12.12", "doh.pub", "/dns-query"),
 )
+# Keep endpoint work independent of the diagnostic workers waiting for HTTPS.
+_ENDPOINTS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wlan-endpoint")
+_PRIMARY_GRACE_S = 0.25
+_Target = TypeVar("_Target")
+_Result = TypeVar("_Result")
 _icmp = ctypes.WinDLL("iphlpapi", use_last_error=True)
 _icmp.IcmpCreateFile.argtypes = []
 _icmp.IcmpCreateFile.restype = wintypes.HANDLE
@@ -39,33 +47,70 @@ def _bind_ipv4(sock: socket.socket, interface_index: int, source_ip: str) -> Non
     sock.bind((source_ip, 0))
 
 
+def endpoint_results(targets: Sequence[_Target], check: Callable[[_Target], _Result]) -> Iterator[tuple[_Target, _Result]]:
+    """Keep the fast path to one endpoint. Start backups if the first one stalls or fails."""
+    if not targets:
+        return
+    if len(targets) == 1:
+        yield targets[0], check(targets[0])
+        return
+    first = _ENDPOINTS.submit(check, targets[0])
+    jobs = {first: targets[0]}
+    try:
+        done, _ = wait(jobs, timeout=_PRIMARY_GRACE_S)
+        if done:
+            # The caller stops consuming on success, before any backup is scheduled.
+            yield jobs.pop(first), first.result()
+        for target in targets[1:]:
+            jobs[_ENDPOINTS.submit(check, target)] = target
+        for job in as_completed(jobs):
+            yield jobs[job], job.result()
+    finally:
+        for job in jobs:
+            job.cancel()
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTPS probe timed out")
+    return remaining
+
+
 def _https_response(address: str, host: str, path: str, interface_index: int, source_ip: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
+            sock.settimeout(_remaining(deadline))
             _bind_ipv4(sock, interface_index, source_ip)
             sock.connect((address, 443))
-            with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as tls:
+            context = ssl.create_default_context()
+            sock.settimeout(_remaining(deadline))
+            with context.wrap_socket(sock, server_hostname=host) as tls:
+                tls.settimeout(_remaining(deadline))
                 tls.sendall((
                     f"GET {path}?name=example.com&type=A HTTP/1.1\r\nHost: {host}\r\n"
                     "Accept: application/dns-json\r\nConnection: close\r\n\r\n"
                 ).encode("ascii"))
                 with http.client.HTTPResponse(tls) as response:
+                    tls.settimeout(_remaining(deadline))
                     response.begin()
                     if response.status != 200:
                         return False
+                    tls.settimeout(_remaining(deadline))
                     body = json.loads(response.read(4096))
-                    return body.get("Status") == 0 and any(item.get("type") == 1 for item in body.get("Answer", []))
+                    return (time.monotonic() <= deadline and body.get("Status") == 0
+                            and any(item.get("type") == 1 for item in body.get("Answer", [])))
     except (OSError, ValueError, AttributeError, TypeError, http.client.HTTPException):
         return False
 
 
 def verify_https(interface_index: int, source_ip: str, timeout: float = 3.0) -> bool:
     """Verify a public HTTPS response with normal certificate and hostname validation."""
-    return any(
-        _https_response(address, host, path, interface_index, source_ip, timeout)
-        for address, host, path in _HTTPS_TARGETS
-    )
+    def check(target: tuple[str, str, str]) -> bool:
+        return _https_response(*target, interface_index, source_ip, timeout)
+
+    return any(ok for _, ok in endpoint_results(_HTTPS_TARGETS, check))
 
 
 @dataclass

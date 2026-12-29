@@ -82,7 +82,7 @@ def reconnect(
     # 查询可能耗时。再次核对接口和连接状态后下发命令。
     state = wlan.query(ssid, interface_guid)
     current = _repair_adapter(state, interface_guid)
-    if not current or current.name != adapter.name:
+    if not current or current.name != adapter.name or current.if_index != adapter.if_index:
         return RemedyResult(False, "reconnect", "无线网卡在查询期间发生变化，跳过重连", reason="source_changed")
     if confirm_source is not None and not state.connected:
         return RemedyResult(False, "reconnect", "自动连接已结束，跳过本次切换", reason="source_changed")
@@ -91,8 +91,8 @@ def reconnect(
             return RemedyResult(True, "reconnect", f"{adapter.name} 已关联 {ssid}", reason="already_associated")
         if state.connected and state.ssid not in switch_from:
             return RemedyResult(False, "reconnect", "无线接口已连接其他网络，跳过切换", reason="other_network")
-        if permit_switch and not permit_switch():
-            return RemedyResult(False, "reconnect", "双网切换已关闭", reason="disabled")
+    if permit_switch and not permit_switch():
+        return RemedyResult(False, "reconnect", "网络操作已取消", reason="disabled")
     if only_disconnected and state.connected:
         return RemedyResult(False, "reconnect", "无线接口已经关联，跳过重连", reason="already_associated")
     if not allow_switch and state.connected and state.ssid != ssid:
@@ -128,7 +128,10 @@ def reconnect(
         return RemedyResult(False, "reconnect", f"{adapter.name}: {exc}", time.monotonic() - start)
 
 
-def renew_ip(ssid: str, *, interface_guid: str, only_without_ipv4: bool = False) -> RemedyResult:
+def renew_ip(
+    ssid: str, *, interface_guid: str, only_without_ipv4: bool = False,
+    permit_renew: Callable[[], bool] | None = None,
+) -> RemedyResult:
     """对已关联目标 SSID 且启用 DHCP 的无线网卡直接续约。"""
     start = time.monotonic()
     state = wlan.query(ssid, interface_guid)
@@ -139,6 +142,17 @@ def renew_ip(ssid: str, *, interface_guid: str, only_without_ipv4: bool = False)
         return RemedyResult(False, "renew_ip", f"{adapter.name} 未启用 DHCP，跳过续约", reason="dhcp_disabled")
     if only_without_ipv4 and adapter.ipv4:
         return RemedyResult(False, "renew_ip", f"{adapter.name} 已有可用 IPv4 地址，跳过续约", reason="address_present")
+    if permit_renew is not None:
+        identity = (adapter.name, adapter.if_index)
+        if not permit_renew():
+            return RemedyResult(False, "renew_ip", "网络操作已取消", reason="disabled")
+        state = wlan.query(ssid, interface_guid)
+        current = _repair_adapter(state, interface_guid)
+        if (not current or not state.connected or state.ssid != ssid or not current.dhcp_enabled
+                or (current.name, current.if_index) != identity):
+            return RemedyResult(False, "renew_ip", "无线接口或网络已变化，跳过续约", reason="source_changed")
+        if only_without_ipv4 and current.ipv4:
+            return RemedyResult(False, "renew_ip", "已获得可用 IPv4 地址，跳过续约", reason="address_present")
     try:
         run_hidden(["ipconfig", "/renew", adapter.name], timeout=40, check=True)
     except (OSError, subprocess.SubprocessError) as exc:

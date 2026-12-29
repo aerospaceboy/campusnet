@@ -79,13 +79,8 @@ def _internet_probe(
 
     if not targets:
         return False, -1, "无可用探测目标"
-    first = check(targets[0])
-    if first.ok:
-        return True, first.latency_ms, f"{targets[0]} 可达"
-    failures = [f"{targets[0]} {first.detail}"]
-    # Only query the other endpoints after the normal fast path fails.
-    remaining = list(_PROBES.map(check, targets[1:]))
-    for target, result in zip(targets[1:], remaining):
+    failures = []
+    for target, result in probe.endpoint_results(targets, check):
         if result.ok:
             return True, result.latency_ms, f"{target} 可达"
         failures.append(f"{target} {result.detail}")

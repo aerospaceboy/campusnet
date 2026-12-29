@@ -2,6 +2,7 @@
 import ctypes
 import socket
 import subprocess
+import threading
 import unittest
 from contextlib import ExitStack
 from ctypes import wintypes
@@ -54,6 +55,52 @@ class ConnectivityTests(unittest.TestCase):
             result = diagnose.diagnose(config.DEFAULTS)
         self.assertTrue(result.healthy)
         self.assertFalse(result.gateway_ok)
+
+    def test_stalled_tcp_target_does_not_block_the_other_bound_probes(self):
+        backup = threading.Event()
+        stalled = threading.Event()
+
+        def tcp(address, port, timeout, *, interface_index, source_ip):
+            self.assertEqual((interface_index, source_ip), (17, SOURCE))
+            if address == "192.0.2.1":
+                if not backup.wait(1.5):
+                    stalled.set()
+                return probe.ProbeResult(False)
+            backup.set()
+            return probe.ProbeResult(True, 4)
+
+        with (patch.object(wlan, "query", return_value=self.link),
+              patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+              patch.object(probe, "tcp_probe", side_effect=tcp),
+              patch.object(probe, "ping", return_value=True),
+              patch.object(probe, "dns_query", return_value=["198.51.100.10"])):
+            sample = diagnose.diagnose({**config.DEFAULTS, "targets": ["192.0.2.1:443", "192.0.2.2:443"]})
+        self.assertTrue(sample.healthy)
+        self.assertTrue(backup.is_set())
+        self.assertFalse(stalled.is_set())
+
+    def test_stalled_https_endpoint_does_not_block_a_verified_second_endpoint(self):
+        backup = threading.Event()
+        stalled = threading.Event()
+
+        def https(address, host, path, index, source, timeout):
+            self.assertEqual((index, source), (17, SOURCE))
+            if address == probe._HTTPS_TARGETS[0][0]:
+                if not backup.wait(1.5):
+                    stalled.set()
+                return False
+            backup.set()
+            return True
+
+        with patch.object(probe, "_https_response", side_effect=https):
+            self.assertTrue(probe.verify_https(17, SOURCE))
+        self.assertTrue(backup.is_set())
+        self.assertFalse(stalled.is_set())
+
+    def test_fast_https_keeps_the_second_endpoint_idle(self):
+        with patch.object(probe, "_https_response", return_value=True) as backend:
+            self.assertTrue(probe.verify_https(17, SOURCE))
+        self.assertEqual(backend.call_count, 1)
 
     def test_one_dns_test_domain_cannot_force_a_switch_on_verified_https(self):
         sample = diagnose.Diagnosis(status=diagnose.NetStatus.DNS_FAIL, interface_guid=GUID, ssid=SSID,
@@ -260,6 +307,49 @@ class RepairTests(unittest.TestCase):
         self.scan_visible = stack.enter_context(patch.object(wlan, "scan_ssid_visible", return_value=True))
         self.command = stack.enter_context(patch.object(remedy, "run_hidden"))
         stack.enter_context(patch.object(remedy.time, "sleep"))
+
+    def test_formal_reconnect_is_cancelled_if_permission_changes_during_scan(self):
+        self.wlan.connected = False
+        self.wlan.ssid = ""
+        cfg = {**config.DEFAULTS, "interface_guid": GUID, "_enforce_live_policy": True}
+        denied = threading.Event()
+
+        def scan(*args):
+            denied.set()
+            return True
+
+        self.scan_visible.side_effect = scan
+        with (patch.object(guard.state, "load", return_value={}), patch.object(guard.state, "save"),
+              patch.object(guard.policy, "permits", side_effect=lambda *_: not denied.is_set()),
+              patch.object(guard.events, "recent_auth_failure", return_value=None),
+              patch.object(guard.journal, "record"), patch.object(remedy, "_wait_connected", return_value=False)):
+            worker = guard.Guard(cfg)
+            worker._remediate(diagnose.Diagnosis(status=diagnose.NetStatus.WIFI_DISCONNECTED, interface_guid=GUID))
+        self.scan_visible.assert_called_once()
+        self.command.assert_not_called()
+        self.assertEqual(worker.fault_attempts, {})
+
+    def test_formal_dhcp_rechecks_permission_and_current_ip_before_dispatch(self):
+        self.adapter.ipv4.clear()
+        for reason in ("permission", "ipv4", "manual", "renamed"):
+            self.wlan.ssid = SSID
+            self.adapter.ipv4.clear()
+            self.adapter.name = WIFI
+
+            def permit():
+                if reason == "ipv4":
+                    self.adapter.ipv4.append(SOURCE)
+                if reason == "manual":
+                    self.wlan.ssid = "Other"
+                if reason == "renamed":
+                    self.adapter.name = "New name"
+                return reason != "permission"
+
+            with self.subTest(reason=reason):
+                result = remedy.renew_ip(SSID, interface_guid=GUID, only_without_ipv4=True, permit_renew=permit)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.reason)
+                self.command.assert_not_called()
 
     def test_reconnect_only_touches_selected_interface(self):
         self.assertTrue(remedy.reconnect(SSID, interface_guid=GUID).ok)

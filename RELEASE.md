@@ -1,18 +1,27 @@
-# CampusNetGuard v1.2.0
+# CampusNetGuard v1.2.1
 
-[Windows x64 下载](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.0) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md)
+[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.1) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.0 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.0...v1.2.1)
 
-## 本版变化
+## 本版改进
 
-- 增加同一无线网卡上的双网切换。切换前确认原连接仍有故障，切换后绑定目标接口复验公网 HTTPS。能上网的备用网络可以一直使用。
+本版兼容 v1.2.0 的配置格式，新安装仍采用观察模式。升级不会自动授予新的网络操作权限。
+
+- 修复扫描不可用时已获许可的 DHCP 续约也被阻塞的问题。重连与续约在命令下发前再核对权限和网络状态。
+- 修复 Windows 自动连到无公网网络后，守护自己的一次连接失败可能阻塞后续扫描的问题。只有原自动连接未变、事件编号和时间与本次失败一致时才延续判断。
+- 首个探测点响应缓慢时并行尝试其他端点。授权双网的首次故障复核保持正常采样间隔，两网持续失效时仍按指数退避。
+- 状态查询分别显示程序和上次采样进程的版本。故障报告补充目标网络认证事件，区分连接命令成功率和整次故障的恢复耗时。长时间窗口使用精简采样记录，降低查询时内存占用。
+
+## 延续的双网能力
+
+- 在同一无线网卡上切换双网。切换前确认原连接仍有故障，切换后绑定目标接口复验公网 HTTPS。能上网的备用网络可以一直使用。
 - 通过 Windows WLAN 通知确认扫描完成。区分未发现、不可连接、超时和系统错误。两个网络都不可见时持续重扫。
 - 两条网络都可见但都无法上网时，采用有上限的指数退避持续轮流复验。保存下次检查时间，避免进程重启后密集尝试。直接重连、DHCP 续约和明确凭据拒绝仍有独立限制。
 - 识别 Windows 自动接入无公网网络的特定情形。手动选网、其他网络可用或事件不足时保持原连接。
-- 增加扫描与切换记录、故障报告和独立的 WHUT-WLAN 无感认证试验许可。后者需要先在校方完成设备绑定，等待符合条件的自然事件。
+- 本地保存扫描与切换记录及故障报告。WHUT-WLAN 无感认证试验需要先在校方完成设备绑定并单独授权，再等待符合条件的自然事件。
 
 ## 安装和迁移
 
-发行文件包括 `CampusNetGuard-1.2.0-windows-x64.zip` 和同名 `.sha256`。完整解压后可直接运行，不需额外安装 Python。二进制未签名。请从本仓库 Releases 取得文件并校验。
+发行文件包括 `CampusNetGuard-1.2.1-windows-x64.zip` 和 `CampusNetGuard-1.2.1-windows-x64.sha256`。完整解压即可运行，无需另装 Python。二进制未签名。请从本仓库 Releases 取得文件并校验。
 
 旧版升级时保留旧目录和本机数据备份。先在旧目录卸载任务，默认保留数据。在新目录运行 `.\install.ps1 -ValidateOnly` 预检，再以原用户安装。不要在守护程序运行时覆盖文件，也不要同时注册源码版和打包版。回滚时先卸载新目录的任务，再从原目录安装旧版。
 
@@ -29,7 +38,7 @@ $python = '.\.venv-build\Scripts\python.exe'
 & $python -m pip check
 & $python -B -m unittest discover -s tests -v
 & $python -B tools/build_windows.py
-Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.0-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.1-windows-x64.zip
 ```
 
 打包脚本从上游下载第三方许可文本及 pystray 源码，在临时目录构建，检查版本、托盘模块和 ZIP 完整性，输出 ZIP 与校验文件。详见 [第三方组件说明](THIRD_PARTY_NOTICES.md)。不同构建的文件时间等元数据可能不同，校验文件对应同一次构建。

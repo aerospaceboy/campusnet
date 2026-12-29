@@ -111,34 +111,87 @@ def query(ssid: str, interface_guid: str, ids: tuple[int, ...] = AUTH_EVENTS, *,
         return None
 
 
+def _automatic_profile(fields: dict, ssid: str) -> bool:
+    mode = fields.get("ConnectionMode", "").strip().casefold()
+    return fields.get("SSID") == ssid and mode in ("使用配置文件自动连接", "automatic connection with a profile")
+
+
 def _automatic_attempt(records: list, ssid: str, terminal: int) -> bool:
     if [row[0] for row in records[:2]] != [terminal, 8000]:
         return False
-    for _, _, _, fields in records[:2]:
-        mode = fields.get("ConnectionMode", "").strip().casefold()
-        if fields.get("SSID") != ssid or mode not in ("使用配置文件自动连接", "automatic connection with a profile"):
-            return False
-    return True
+    return all(_automatic_profile(row[3], ssid) for row in records[:2])
 
 
-def offline_auto_join(ssid: str, interface_guid: str, managed: tuple[str, ...] | str, since: float) -> int | None:
+def _matched_failure(row: tuple, proof: dict) -> bool:
+    return (row[0] == 8002 and row[2] == proof.get("failed_id") and row[1] == proof.get("failed_ts")
+            and row[3].get("SSID") == proof.get("target"))
+
+
+def confirm_failed_join(
+    interface_guid: str, source: str, target: str, connection_id: int,
+    started: float, finished: float, previous: dict | None = None,
+) -> dict | None:
+    """Correlate a failed guard command with the exact still-connected auto-join."""
+    try:
+        rows = list(_interface_records(_event_xml(LOG, (8000, 8001, 8002, 8003), 32), interface_guid))
+    except (OSError, subprocess.SubprocessError, ET.ParseError):
+        return None
+    if len(rows) < 3 or source == target:
+        return None
+    failed, requested, prior = rows[:3]
+    if (failed[0] != 8002 or requested[0] != 8000 or not prior[2] < requested[2] < failed[2]
+            or not started <= requested[1] <= failed[1] <= finished
+            or any(row[3].get("SSID") != target for row in (failed, requested))):
+        return None
+    # Every pair must follow the original connection or our previously proven pair directly.
+    if prior[0] == 8001 and prior[2] == connection_id and _automatic_profile(prior[3], source):
+        connected_ts = prior[1]
+    elif (isinstance(previous, dict) and previous.get("connection_id") == connection_id
+          and isinstance(previous.get("connected_ts"), (int, float)) and _matched_failure(prior, previous)):
+        connected_ts = previous["connected_ts"]
+    else:
+        return None
+    return {"connection_id": connection_id, "connected_ts": connected_ts, "target": target,
+            "requested_id": requested[2], "failed_id": failed[2], "failed_ts": failed[1]}
+
+
+def offline_auto_join(
+    ssid: str, interface_guid: str, managed: tuple[str, ...] | str, since: float,
+    *, failed_join: dict | None = None,
+) -> int | None:
     """Require a matching driver drop or failed Windows auto-connect to a managed network."""
     targets = (managed,) if isinstance(managed, str) else managed
     if not ssid or not targets or ssid in targets or not interface_guid:
         return None
     try:
-        # Reverse chronological order. Any newer manual connection or new attempt invalidates the match.
+        # Reverse chronological order. Never skip a newer user action or unrelated attempt.
         xml = _event_xml(LOG, (8000, 8001, 8002, 8003), 32)
         records = list(_interface_records(xml, interface_guid))
-        if len(records) < 3 or not _automatic_attempt(records, ssid, 8001):
+        if len(records) < 3:
             return None
-        connected = records[0]
-        previous = records[2]
-        prior_ssid = previous[3].get("SSID")
-        if previous[1] < since or prior_ssid not in targets:
-            return None
-        driver_drop = previous[0] == 8003 and previous[3].get("ReasonCode") == "0"
-        if not driver_drop and not _automatic_attempt(records[2:], prior_ssid, 8002):
+        if _automatic_attempt(records, ssid, 8001):
+            connected = records[0]
+            previous = records[2]
+            prior_ssid = previous[3].get("SSID")
+            if previous[1] < since or prior_ssid not in targets:
+                return None
+            driver_drop = previous[0] == 8003 and previous[3].get("ReasonCode") == "0"
+            if not driver_drop and not _automatic_attempt(records[2:], prior_ssid, 8002):
+                return None
+        elif (isinstance(failed_join, dict) and failed_join.get("target") in targets
+              and _matched_failure(records[0], failed_join)
+              and records[1][0] == 8000 and records[1][2] == failed_join.get("requested_id")
+              and records[1][3].get("SSID") == failed_join["target"]):
+            connected = next((row for row in records if row[0] in (8001, 8003)), None)
+            if connected is None:
+                # Repeated failed attempts may have pushed the live association out of the short query.
+                links = _event_xml(LOG, (8001, 8003), 32)
+                connected = next(_interface_records(links, interface_guid), None)
+            if (not connected or connected[0] != 8001 or not _automatic_profile(connected[3], ssid)
+                    or connected[2] != failed_join.get("connection_id") or connected[1] < since
+                    or connected[1] != failed_join.get("connected_ts")):
+                return None
+        else:
             return None
 
         # Check the most recent NCSI state of each address family for this association only.

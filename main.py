@@ -146,6 +146,7 @@ def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
 
 def cmd_status(cfg: dict) -> int:
     st = state.load()
+    print(f"程序版本: {__version__}   最近采样进程版本: {st.get('worker_version') or '未记录'}")
     retry = st.get("retry", {})
     active = retry.get("ssid") or cfg.get("ssid")
     if cfg.get("fallback_ssid"):

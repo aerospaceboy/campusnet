@@ -186,6 +186,80 @@ class FailoverTests(unittest.TestCase):
                 self.assertEqual(self.repairs, [])
                 clock.return_value += 30
 
+    def test_associated_dhcp_recovery_is_independent_of_scan_availability(self):
+        for status in ("timeout", "request_error", "scan_failed", "list_error", "complete"):
+            self.current = BACKUP
+            self.status[BACKUP] = NetStatus.NO_IP
+            self.visible.clear()
+            self.scans.side_effect = self.scan if status == "complete" else None
+            self.scans.return_value = wlan.ScanResult(GUID, status, {PRIMARY: None, BACKUP: None})
+
+            def renew(ssid, *, interface_guid, only_without_ipv4, **kwargs):
+                self.assertEqual((ssid, interface_guid, only_without_ipv4), (BACKUP, GUID, True))
+                self.status[BACKUP] = NetStatus.OK
+                return remedy.RemedyResult(True, "renew_ip")
+
+            with (self.subTest(scan=status), patch.object(guard.state, "load", return_value={}),
+                  patch.object(guard.time, "time", return_value=10000) as clock,
+                  patch.object(guard.remedy, "renew_ip", side_effect=renew) as dhcp):
+                worker = guard.Guard(self.cfg)
+                worker._cycle_once()
+                dhcp.assert_not_called()
+                clock.return_value += 10
+                worker._cycle_once()
+                dhcp.assert_called_once()
+                self.assertEqual(self.switches, [])
+                self.assertIsNone(worker.incident)
+                self.assertTrue(worker._st["last_verified_recovery_ts"])
+                self.assertTrue(worker._st["last_https"]["verified"])
+                self.assertEqual(worker._st["last_status"], "ok")
+
+    def test_scan_failure_does_not_override_safety_or_the_dhcp_budget(self):
+        self.scans.side_effect = None
+        self.scans.return_value = wlan.ScanResult(GUID, "timeout", {PRIMARY: None, BACKUP: None})
+        for case in ("unapproved", "manual", "rejected", "ipv4_returned", "budget"):
+            self.current = BACKUP
+            self.status[BACKUP] = NetStatus.NO_IP
+            self.rejected = {BACKUP} if case == "rejected" else set()
+
+            def scan(*args, **kwargs):
+                if case == "manual":
+                    self.current = "Other"
+                if case == "ipv4_returned":
+                    self.status[BACKUP] = NetStatus.OK
+                return self.scans.return_value
+
+            self.scans.side_effect = scan
+            with (self.subTest(case=case), patch.object(guard.state, "load", return_value={}),
+                  patch.object(guard.time, "time", return_value=10000) as clock,
+                  patch.object(guard.events, "offline_auto_join", return_value=None),
+                  patch.object(guard.policy, "permits", return_value=case != "unapproved"),
+                  patch.object(guard.remedy, "renew_ip", return_value=remedy.RemedyResult(False, "renew_ip")) as dhcp):
+                worker = guard.Guard(self.cfg)
+                for _ in range(10):
+                    worker._cycle_once()
+                    clock.return_value += 10
+                self.assertEqual(dhcp.call_count, worker.max_attempts if case == "budget" else 0)
+                self.assertEqual(self.switches, [])
+                self.assertNotIn("last_verified_recovery_ts", worker._st)
+
+    def test_incident_includes_target_authentication_on_verified_failover(self):
+        def events_for(ssid, guid, ids, *, limit):
+            self.assertEqual(guid, GUID)
+            if ssid == BACKUP:
+                return [guard.events.WlanEvent(12012, 10000, 3), guard.events.WlanEvent(12013, 9000, 1)]
+            return [guard.events.WlanEvent(8003, 9999, 2)]
+
+        with (patch.object(guard.time, "time", return_value=10000),
+              patch.object(guard.events, "query", side_effect=events_for),
+              patch.object(guard.journal, "incident_file") as write):
+            self.worker()._cycle_once(force=True)
+        report = write.call_args.args[0]
+        self.assertEqual(report["windows_wlan_events"][0]["event_id"], 8003)
+        self.assertEqual(report["recovery_wlan_events"]["ssid"], BACKUP)
+        self.assertEqual([r["event_id"] for r in report["recovery_wlan_events"]["events"]], [12012])
+        self.assertEqual(report["outcome"], "failover")
+
     def test_healthy_manual_and_observe_paths_do_not_start_scans(self):
         self.status[PRIMARY] = NetStatus.OK
         worker = self.worker()
@@ -610,6 +684,27 @@ class FailoverTests(unittest.TestCase):
                 self.assertEqual(self.switches, expected)
                 self.assertEqual(worker.failover, {})
 
+    def test_egress_backoff_does_not_delay_an_authorized_first_failover(self):
+        self.status[PRIMARY] = NetStatus.UPSTREAM_DOWN
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.worker()
+            worker._cycle_once()
+            self.assertEqual(self.switches, [])
+            self.assertEqual(worker._poll_period, worker.interval)
+            clock.return_value += worker._poll_period
+            worker._cycle_once()
+            self.assertEqual(self.switches, [BACKUP])
+            self.assertTrue(worker._st["last_https"]["verified"])
+            self.assertEqual(worker._poll_period, worker.interval)
+
+    def test_egress_backoff_is_kept_without_failover_permission(self):
+        self.status[PRIMARY] = NetStatus.UPSTREAM_DOWN
+        with patch.object(guard.policy, "permits_failover", return_value=False):
+            worker = self.worker()
+            worker._cycle_once()
+            self.assertGreater(worker._poll_period, worker.interval)
+            self.assertEqual(self.switches, [])
+
     def test_current_network_recovers_between_turns(self):
         self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
         with patch.object(guard.time, "time", return_value=1000) as clock:
@@ -823,6 +918,47 @@ class FailoverTests(unittest.TestCase):
                 worker._cycle_once(force=True)
                 self.assertEqual(self.switches, [])
                 self.assertEqual(self.repairs, [])
+
+    def test_failed_guard_join_cannot_hide_the_still_offline_windows_fallback(self):
+        self.current = "Fallback"
+        self.status[PRIMARY] = NetStatus.OK
+        self.visible = {BACKUP}
+        auto = {"SSID": self.current, "ConnectionMode": "automatic connection with a profile"}
+        history = [(8001, 9998, 13, auto), (8000, 9997, 12, auto),
+                   (8003, 9996, 11, {"SSID": PRIMARY, "ReasonCode": "0"})]
+        ncsi = [(4042, 9999, 14, {"Family": "0", "Capability": "1", "CapabilityChangeReason": "5"})]
+
+        def read(channel, ids, limit):
+            return [r for r in (history if channel == guard.events.LOG else ncsi) if r[0] in ids][:limit]
+
+        def join(target, **kwargs):
+            if target == BACKUP:
+                self.assertTrue(kwargs["confirm_source"]())
+                self.assertTrue(kwargs["permit_switch"]())
+                self.switches.append(target)
+                history[:0] = [(8002, 10012, 16, {"SSID": target}), (8000, 10011, 15, {"SSID": target})]
+                clock.return_value = 10013
+                return remedy.RemedyResult(False, "reconnect")
+            return self.connect(target, **kwargs)
+
+        with (patch.object(guard.time, "time", return_value=10000) as clock,
+              patch.object(guard.events, "_event_xml", side_effect=read),
+              patch.object(guard.events, "_interface_records", side_effect=lambda items, guid: iter(items)),
+              patch.object(guard.diagnose, "associated_https", return_value=False),
+              patch.object(guard.remedy, "reconnect", side_effect=join)):
+            worker = self.worker({"last_ok_ts": 9900})
+            worker._cycle_once()
+            clock.return_value += 10
+            worker._cycle_once()
+            self.assertEqual(self.switches, [BACKUP])
+            worker = self.worker(worker._st)
+            self.visible = {PRIMARY}
+            for _ in range(6):
+                clock.return_value += 10
+                worker._cycle_once()
+        self.assertEqual(self.switches, [BACKUP, PRIMARY])
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertIsNone(worker.incident)
 
     def test_offline_auto_join_tries_original_when_backup_is_missing(self):
         self.current = "other"

@@ -1,10 +1,22 @@
 # CampusNetGuard
 
-Windows 校园网守护工具，支持武汉理工大学 **WHUT-WLAN** 和 **WHUT-1X**。它在指定的无线网卡上检查公网是否可用。开启双网切换后，当前网络失效时会尝试另一条，只有通过同一接口的 HTTPS 验证才确认恢复。健康连接会继续使用，包括已经恢复上网的备用网。
+面向 Windows 的校园网守护工具，支持武汉理工大学 **WHUT-WLAN** 和 **WHUT-1X**。它通过指定无线网卡检查公网是否可用。启用双网切换后，当前网络失效时会尝试另一条。只有同一网卡通过公网 HTTPS 验证才确认恢复。备用网络可用时会继续使用，避免无故切回。
 
-**[下载 v1.2.0 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.0/CampusNetGuard-1.2.0-windows-x64.zip)** · [SHA-256](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.0/CampusNetGuard-1.2.0-windows-x64.sha256) · [更新与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
+**[下载 v1.2.1 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.1/CampusNetGuard-1.2.1-windows-x64.zip)** · [SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.1/CampusNetGuard-1.2.1-windows-x64.sha256) · [升级与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
 
 本项目由社区维护，与学校无隶属关系。需具备合法校园网使用权限，并在 Windows 中保存目标网络配置。程序沿用 Windows 认证和证书验证。校方要求重新输入凭据或处理账号状态时，可能仍需人工操作。
+
+## v1.2.1 更新
+
+| 遇到的情况 | 本版处理 |
+|---|---|
+| Wi-Fi 已关联，但没有可用 IPv4，扫描也失败了 | 独立复查本机 DHCP 状态。仅对已授权的目标网络和无线接口续约。 |
+| Windows 自动连上无公网网络，第一次切回校园网失败 | 核对原自动连接和本次失败的事件顺序、目标及命令时间。证据匹配且公网仍不可用时，继续尝试另一条校园网。 |
+| 首个公网探测点迟迟没有响应 | 并行尝试备用端点。启用双网时，第一次出口异常仍按正常采样间隔复核。 |
+| 扫描期间暂停守护或撤销许可 | 发出命令前再次核对权限和网卡状态，已取消的操作不消耗重试次数。 |
+| 需要判断一次掉线是否由守护恢复 | 报告区分连接尝试和整次掉线，补充恢复目标的认证事件，并从本地故障文件补回已轮转的切换记录。 |
+
+**首次安装默认为观察模式。** 自动切换、直接修复和无感认证试验分别授权。自然认证过期后的无人值守恢复仍待真实事件验证。
 
 ## 安装与首次检查
 
@@ -13,11 +25,14 @@ Windows 校园网守护工具，支持武汉理工大学 **WHUT-WLAN** 和 **WHU
 1. 将 ZIP 和校验文件放在同一文件夹。在该文件夹打开 PowerShell，核对文件完整性。发行文件未做代码签名。
 
 ```powershell
-$file = 'CampusNetGuard-1.2.0-windows-x64'
+$ErrorActionPreference = 'Stop'
+Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Force
+$file = 'CampusNetGuard-1.2.1-windows-x64'
 $expected = ((Get-Content -LiteralPath ".\$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath ".\$file.zip" -Algorithm SHA256).Hash -ne $expected) {
     throw 'SHA-256 mismatch'
 }
+Write-Output 'SHA-256 OK'
 ```
 
 2. 把 ZIP 完整解压到固定目录，保留 `_internal`、程序和脚本的相对位置。在解压后的程序目录执行预检。以下命令不会切换网络。默认目标为 `WHUT-1X`，当前连接其他网络时，诊断可能显示未连接目标。
@@ -80,7 +95,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
 | 当前校园网失效 | 默认连续两次异常后复查，等待指定网卡的 Windows 扫描完成，再尝试另一条。若未恢复，原网络可用时尝试切回并复验。 |
 | 两条网都搜不到，或扫描失败 | 约 30 秒后重新扫描。超时和空结果分别记录，不用旧缓存判定不可见。 |
 | 只有一条可见但没有公网 | 继续寻找另一条。单条网络连接失败达到短期次数上限后，进入冷却，仍会重扫。 |
-| 两条都可见但都没有公网 | 按默认 10、20、40、80、120 秒的间隔轮流复验，此后上限为 120 秒。当前连接仍会采样，恢复后停止切换。 |
+| 两条都可见但都没有公网 | 按默认 10、20、40、80、120 秒退避轮流复验。120 秒是退避设置上限，实际间隔还包含采样和状态确认时间。当前连接恢复后停止切换。 |
 | Windows 自动连上其他无公网 Wi-Fi | 仅在同一接口的自动连接事件、系统连通性记录和连续失败相互印证时尝试切回。手动选网、网络可用或证据不足时保持原连接。 |
 | 明确的凭据拒绝 | 暂停对被拒网络的重复认证并告警，检查 Windows 登录提示或联系学校网络服务。 |
 
@@ -92,6 +107,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
 - **WHUT-WLAN 无感认证试验**需要先确认学校已绑定该设备、无线配置符合要求且未启用随机硬件地址。启用双网后可执行 `.\CampusNetGuard.exe --arm-native-portal-trial`，等待下一次符合条件的自然门户故障。通过本机重新关联及 HTTPS 验证后，才允许以后每次故障最多一次该操作。程序不会代填网页登录表单。自然过期后的恢复仍待实测。
 
 ## 状态、报告与隐私
+
+`--status` 同时显示程序版本和最近采样进程的版本。核对 `--report` 输出时请区分三种计数。
+
+- `automatic_attempts` 统计滚动日志中实际下发的直接修复尝试。被跳过的动作不计入。
+- `failover_summary` 按单次连接命令统计成功率。`checks` 包含跳过的复验，`attempts` 仅含实际连接尝试。日志轮转后可从月度归档和故障文件补回记录，`restored_from_incidents` 给出从故障文件补回的条数。
+- `outage_summary` 按故障开始时间选取记录。一次故障可能包含多条命令，只记一次最终结果。`automatic_verified` 要求自动动作和最终公网 HTTPS 均有证据，`automatic_within_60s` 使用完整故障耗时。`observed` 表示仅观察到恢复，`open` 表示缺少结束记录。旧文件未结案时请结合最近采样判断当前网络。采样覆盖范围以报告内首尾时间为准。
 
 | 命令 | 用途 |
 |---|---|

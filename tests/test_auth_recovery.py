@@ -170,6 +170,62 @@ class AutoJoinEvidenceTests(unittest.TestCase):
         self.assertIsNone(self.check(self.wlan, refreshed + online + self.local_only))
         self.assertIsNone(self.check(self.wlan, refreshed))
 
+    def test_only_exact_guard_failure_can_extend_an_auto_join(self):
+        terminal = self.event(8002, 16, SSID=SSID)
+        start = self.event(8000, 15, SSID=SSID)
+        history = terminal + start + self.wlan
+        issued = list(events._interface_records(start, GUID))[0][1]
+        with patch.object(events, "run_hidden", return_value=history):
+            proof = events.confirm_failed_join(GUID, "Fallback", SSID, 13, issued, issued + 2)
+            self.assertIsNotNone(proof)
+            self.assertNotIn("Fallback", json.dumps(proof))
+            self.assertIsNone(events.confirm_failed_join(GUID, "Fallback", SSID, 13, issued + .1, issued + 2))
+            self.assertIsNone(events.confirm_failed_join(GUID, "Fallback", SSID, 13, issued, issued + .5))
+            self.assertIsNone(events.confirm_failed_join(GUID, "Fallback", SSID, 99, issued, issued + 2))
+            self.assertIsNone(events.confirm_failed_join(GUID, "Fallback", "Another", 13, issued, issued + 2))
+            self.assertIsNone(events.confirm_failed_join(OTHER, "Fallback", SSID, 13, issued, issued + 2))
+
+        def read(wlan, ncsi=self.local_only):
+            with patch.object(events, "run_hidden", side_effect=[wlan, ncsi]):
+                return events.offline_auto_join("Fallback", GUID, SSID, 0, failed_join=proof)
+
+        self.assertEqual(read(history), 13)
+        self.assertIsNone(self.check(history, self.local_only))
+        self.assertIsNone(read(history, ""))
+        self.assertIsNone(read(history, self.event(4042, 17, Family=0, Capability=2) + self.local_only))
+        for invalid in (
+            self.event(8000, 17, SSID="Manual") + history,
+            self.event(8003, 17, SSID="Fallback") + history,
+            self.event(8001, 17, SSID="Fallback", ConnectionMode="manual") + history,
+            history.replace(terminal, self.event(8002, 18, SSID=SSID)),
+            history.replace(start, self.event(8000, 14, SSID=SSID)),
+            history.replace("自动连接", "手动连接"),
+            history.replace(SSID, "Other"),
+            terminal + start + self.event(8003, 14, SSID="Fallback") + self.wlan,
+        ):
+            self.assertIsNone(read(invalid))
+
+    def test_long_chain_of_failed_guard_joins_requires_an_unbroken_association(self):
+        history = self.wlan
+        proof = None
+        for start_id in range(15, 52, 2):
+            start = self.event(8000, start_id, SSID=SSID)
+            terminal = self.event(8002, start_id + 1, SSID=SSID)
+            history = terminal + start + history
+            issued = list(events._interface_records(start, GUID))[0][1]
+            with patch.object(events, "run_hidden", return_value=history):
+                proof = events.confirm_failed_join(GUID, "Fallback", SSID, 13, issued, issued + 2, proof)
+            self.assertIsNotNone(proof)
+        short = history.removesuffix(self.wlan)
+        with patch.object(events, "run_hidden", side_effect=[short, self.wlan, self.local_only]):
+            self.assertEqual(events.offline_auto_join("Fallback", GUID, SSID, 0, failed_join=proof), 13)
+        with patch.object(events, "run_hidden", side_effect=[short, self.event(8003, 54, SSID="Fallback")]):
+            self.assertIsNone(events.offline_auto_join("Fallback", GUID, SSID, 0, failed_join=proof))
+        manual = self.event(8000, 53, SSID="Manual")
+        later = self.event(8002, 55, SSID=SSID) + self.event(8000, 54, SSID=SSID)
+        with patch.object(events, "run_hidden", return_value=later + manual + history):
+            self.assertIsNone(events.confirm_failed_join(GUID, "Fallback", SSID, 13, issued, issued + 6, proof))
+
 
 class StatePersistenceTests(unittest.TestCase):
     def test_temporary_file_lock_preserves_newest_retry_state_across_restart(self):
@@ -232,6 +288,21 @@ class RecoveryTests(unittest.TestCase):
         https.assert_called_once_with(2, "192.0.2.10")
         self.assertTrue(worker.next_attempt_ts > time.time())
         self.assertNotIn("last_recovery_ts", worker._st)
+
+    def test_failed_https_after_formal_repair_does_not_leave_a_green_tray(self):
+        worker = self.worker({**config.DEFAULTS, "_enforce_live_policy": True})
+        self.healthy.ssid = SSID
+        with (patch.object(guard.policy, "permits", return_value=True),
+              patch.object(guard.policy, "current", return_value={}),
+              patch.object(guard.diagnose, "diagnose", return_value=self.healthy),
+              patch.object(guard.diagnose, "_same_wlan", return_value=True),
+              patch.object(guard.diagnose, "verify_public", return_value=False),
+              patch.object(worker, "_exec", return_value=True)):
+            worker._remediate(self.failure)
+        self.assertFalse(worker.snapshot().healthy)
+        self.assertFalse(worker._st["last_https"]["verified"])
+        self.assertEqual(worker._st["last_status"], "upstream_down")
+        self.assertNotIn("last_verified_recovery_ts", worker._st)
 
     def test_skipped_renewal_does_not_spend_dhcp_budget_or_claim_a_repair(self):
         worker = self.worker({**config.DEFAULTS, "_enforce_live_policy": True})
@@ -397,6 +468,43 @@ class RecoveryTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_report_counts_actual_switches_separately_from_resolved_outages(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
+            now = time.time()
+            rows = [
+                {"action": "not_visible", "verified": False},
+                {"action": "connect_failed", "verified": False},
+                {"action": "connected", "verified": False},
+                {"action": "connected", "verified": True, "target_ssid": SSID},
+            ]
+            for number, row in enumerate(rows):
+                row.update(kind="failover_check", check_id=str(number), time=now - 20 + number)
+                journal.archive("failover-checks", row)
+            logs = Path(folder, "logs")
+            logs.mkdir()
+            (logs / "guard.log").write_text(journal._MARKER + json.dumps(rows[-1]) + "\n", encoding="utf-8")
+            closed = {"started_ts": now - 90, "ended_ts": now - 30, "duration_s": 60,
+                      "latest": {"public_https": True, "ssid": SSID}}
+            journal.incident_file(dict(closed, id="switch", failover_checks=rows))
+            journal.incident_file(dict(closed, id="external", failover_checks=rows[:3]))
+            journal.incident_file(dict(closed, id="slow", duration_s=60.01,
+                                       actions=[{"verified": True, "actions": ["renew_ip"]}]))
+            journal.incident_file(dict(closed, id="unverified", latest={"public_https": False}, failover_checks=rows))
+            journal.incident_file({"id": "pending", "started_ts": now - 60})
+            journal.incident_file(dict(closed, id="old", started_ts=now - 8000))
+            Path(folder, "evidence", "incidents", "damaged.json").write_text("{", encoding="utf-8")
+            report = journal.report(1)
+        self.assertEqual(report["automatic_attempts"], 0)
+        switches = report["failover_summary"]
+        self.assertEqual((switches["checks"], switches["attempts"], switches["verified_successes"]), (4, 3, 1))
+        self.assertEqual(switches["skipped_by_reason"], {"not_visible": 1})
+        self.assertAlmostEqual(switches["verified_success_rate"], 1 / 3)
+        outages = report["outage_summary"]
+        self.assertEqual(outages["started"], 5)
+        self.assertEqual(outages["outcomes"], {"failover": 1, "direct": 1, "observed": 1, "unverified": 1, "open": 1})
+        self.assertEqual(outages["automatic_verified"], 2)
+        self.assertEqual(outages["automatic_within_60s"], 1)
+
     def test_report_applies_the_same_gap_limit_as_live_acceptance(self):
         with tempfile.TemporaryDirectory() as folder:
             logs = Path(folder, "logs")
@@ -411,6 +519,28 @@ class ReportTests(unittest.TestCase):
                 report = journal.report(1)
         self.assertEqual(report["max_sample_gap_s"], 42)
         self.assertEqual(report["longest_continuous_seconds"], 10)
+
+    def test_rotated_switch_records_can_be_recovered_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
+            now = time.time()
+            prior = {"time": now - 9000, "action": "connected", "target_ssid": SSID, "verified": False}
+            legacy = {"time": now - 100, "action": "connected", "target_ssid": SSID, "verified": False}
+            missing = {"time": now - 90, "action": "connect_failed", "target_ssid": "Other", "verified": False}
+            current = {"time": now - 5, "action": "connected", "target_ssid": SSID, "verified": True,
+                       "check_id": "current"}
+            journal.incident_file({"id": "spanning", "started_ts": now - 10000,
+                                   "failover_checks": [prior, legacy, missing, current]})
+            journal.archive("failover-checks", {**current, "kind": "failover_check"})
+            logs = Path(folder, "logs")
+            logs.mkdir()
+            (logs / "guard.log.1").write_text(
+                journal._MARKER + json.dumps({**legacy, "kind": "failover_check"}) + "\n", encoding="utf-8")
+            report = journal.report(1)
+        self.assertEqual([item["time"] for item in report["failover_checks"]], [now - 100, now - 90, now - 5])
+        self.assertEqual(report["failover_summary"]["attempts"], 3)
+        self.assertEqual(report["failover_summary"]["verified_successes"], 1)
+        self.assertEqual(report["failover_summary"]["restored_from_incidents"], 1)
+        self.assertEqual(report["outage_summary"]["started"], 0)
 
     def test_cancelled_repairs_are_excluded_from_actual_attempt_counts(self):
         with tempfile.TemporaryDirectory() as folder:

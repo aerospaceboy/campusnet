@@ -98,7 +98,7 @@ def enable_failover(primary: str, fallback: str, guid: str) -> None:
 
 def portal_trial_id(guid: str) -> str:
     trial = current().get("native_portal_trial", {})
-    if trial.get("ssid") == PORTAL_SSID and trial.get("interface_guid") == guid:
+    if isinstance(trial, dict) and trial.get("ssid") == PORTAL_SSID and trial.get("interface_guid") == guid:
         return trial.get("id", "")
     return ""
 
