@@ -144,11 +144,21 @@ def http_probe(
             sock.connect((target, 80))
             sock.sendall(req)
             chunks = bytearray()
+            deadline = time.monotonic() + timeout
             while len(chunks) < 8192:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
                 data = sock.recv(min(4096, 8192 - len(chunks)))
                 if not data:
                     break
                 chunks.extend(data)
+                header, separator, _ = chunks.partition(b"\r\n\r\n")
+                if separator and b"\r\nlocation:" in header.lower():
+                    parts = header.split(None, 2)
+                    if len(parts) > 1 and parts[1] in (b"301", b"302", b"303", b"307", b"308"):
+                        break
         raw = chunks.decode("utf-8", errors="replace")
     except (OSError, ValueError) as exc:
         return HttpResult(False, detail=f"{type(exc).__name__}:{exc}")

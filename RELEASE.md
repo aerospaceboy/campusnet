@@ -1,28 +1,45 @@
-# CampusNetGuard 1.1.0
+# CampusNetGuard v1.2.0
 
-Windows x64 首个 MIT 发布版。Windows ZIP 包含程序、Python 运行时、安装及卸载脚本。正常安装启动观察模式。仅当本机实网证据通过复核且使用了 `-EnableRecovery`，才会执行获准的操作。
+[Windows x64 下载](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.0) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md)
 
-## 使用与验证
+## 本版变化
 
-1. 完整解压 ZIP，把目录保留在用户可写的固定位置。文件夹结构是程序的一部分。
-2. 运行 `CampusNetGuard.exe --version` 和 `CampusNetGuard.exe --diagnose --verify`。诊断通过 Windows 的当前已保存 WLAN 配置进行查询与探测。
-3. 运行 `install.ps1 -ValidateOnly` 检查包。在同一 Windows 登录用户的管理员会话执行 `install.ps1` 注册登录自启。
-4. 查看 `CampusNetGuard.exe --status`。切回纯观察使用托盘菜单或 `--observe-now`。卸载使用 `uninstall.ps1`，项目数据默认留在本机。
+- 增加同一无线网卡上的双网切换。切换前确认原连接仍有故障，切换后绑定目标接口复验公网 HTTPS。能上网的备用网络可以一直使用。
+- 通过 Windows WLAN 通知确认扫描完成。区分未发现、不可连接、超时和系统错误。两个网络都不可见时持续重扫。
+- 两条网络都可见但都无法上网时，采用有上限的指数退避持续轮流复验。保存下次检查时间，避免进程重启后密集尝试。直接重连、DHCP 续约和明确凭据拒绝仍有独立限制。
+- 识别 Windows 自动接入无公网网络的特定情形。手动选网、其他网络可用或事件不足时保持原连接。
+- 增加扫描与切换记录、故障报告和独立的 WHUT-WLAN 无感认证试验许可。后者需要先在校方完成设备绑定，等待符合条件的自然事件。
 
-旧的源码安装与 Windows ZIP 共用任务名。迁移时先卸载旧目录的任务，并保留配置、恢复许可和日志，再从新目录安装。运行数据默认位于 `C:\ProgramData\CampusNetGuard`。
+## 安装和迁移
 
-源码部署的已验证恢复场景及限制见 [验收记录](ACCEPTANCE.md)。Windows ZIP 的发布检查覆盖解包、版本、原生托盘组件、安装预检、只读 HTTPS 和隔离观察进程。Windows 10 x64 完成了本地验证。自然认证彻底失效仍待真实事件验证。二进制未做代码签名。
+发行文件包括 `CampusNetGuard-1.2.0-windows-x64.zip` 和同名 `.sha256`。完整解压后可直接运行，不需额外安装 Python。二进制未签名。请从本仓库 Releases 取得文件并校验。
 
-## 维护与构建
+旧版升级时保留旧目录和本机数据备份。先在旧目录卸载任务，默认保留数据。在新目录运行 `.\install.ps1 -ValidateOnly` 预检，再以原用户安装。不要在守护程序运行时覆盖文件，也不要同时注册源码版和打包版。回滚时先卸载新目录的任务，再从原目录安装旧版。
 
-使用 CPython 3.12.10 x64，构建到独立环境。在源码根目录执行。
+默认安装采用观察模式。空的 `fallback_ssid` 表示单网。双网配置需指定两个不同的 SSID 和同一网卡的有效 GUID。原有直接修复许可只对原 SSID、网卡和故障类型有效。要启用双网切换，请按 [README](README.md) 单独授权并使用 `-EnableRecovery`。切回纯观察可运行 `.\CampusNetGuard.exe --observe-now`。
+
+## 从源码构建
+
+使用 Windows 和 CPython 3.12.10 x64。以下命令在源码根目录执行。构建环境与日常运行环境分离。
 
 ```powershell
 py -3.12 -m venv .venv-build
-.\.venv-build\Scripts\python.exe -m pip install -r requirements-build.txt
-.\.venv-build\Scripts\python.exe -B -m unittest discover -s tests -v
-.\.venv-build\Scripts\python.exe -B tools/build_windows.py
-Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.1.0-windows-x64.zip
+$python = '.\.venv-build\Scripts\python.exe'
+& $python -m pip install -r requirements-build.txt
+& $python -m pip check
+& $python -B -m unittest discover -s tests -v
+& $python -B tools/build_windows.py
+Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.0-windows-x64.zip
 ```
 
-构建时会验证程序版本和托盘依赖，并生成 ZIP 与对应的 SHA-256 文件。开发者可以设置仅当前进程有效的 `CAMPUSNET_TEST_DATA` 指向临时目录，启动独立的观察进程。打包过程需要从第三方上游取得发行许可文本及 pystray 源码。 [第三方组件说明](THIRD_PARTY_NOTICES.md)
+打包脚本从上游下载第三方许可文本及 pystray 源码，在临时目录构建，检查版本、托盘模块和 ZIP 完整性，输出 ZIP 与校验文件。详见 [第三方组件说明](THIRD_PARTY_NOTICES.md)。不同构建的文件时间等元数据可能不同，校验文件对应同一次构建。
+
+源码安装也可在准备好 Python 后运行 `.\install.ps1`，安装器会在项目目录创建运行环境。源码命令使用 `.\.venv\Scripts\python.exe -B main.py` 替换 `.\CampusNetGuard.exe`。
+
+## 发布检查
+
+1. 在独立目录从确认过的源码构建。检查 Git 暂存清单、提交署名和发布文档。配置、恢复许可、原始证据、运行日志与测试输出均留在本机。
+2. 完整解压到含中文和空格的路径，核验 SHA-256、版本、托盘依赖、安装预检、只读诊断和实例互斥。使用临时的 `CAMPUSNET_TEST_DATA` 可以隔离观察进程的数据和互斥体。正式运行前移除该环境变量。
+3. 确认 Windows CI 通过，发布 ZIP 和校验文件。公开下载后重新比对散列。GitHub 自动生成的源码压缩包与 Windows 可运行包用途不同。
+
+普通回归测试不注入网络故障。`tools/live_acceptance.py` 是会中断连接的专项工具，仅在具备授权和安全断网窗口时使用。禁止将其输出提交到公开仓库。

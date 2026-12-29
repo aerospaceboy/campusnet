@@ -6,18 +6,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from campusnet import config, diagnose, events, guard, ipcfg, journal, probe, remedy, wlan
+from campusnet import config, diagnose, events, guard, ipcfg, journal, probe, remedy, state, wlan
 from campusnet.diagnose import Diagnosis, NetStatus
 
 SSID = "WHUT-1X"
-GUID = "{92404A4F-FAD3-4CD9-9A88-E83452D16080}"
-OTHER = "{D8E9BCCC-8041-460E-B053-257E8A4BE125}"
+GUID = "{00000000-0000-4000-8000-000000000001}"
+OTHER = "{00000000-0000-4000-8000-000000000002}"
 
 
 def auth_xml(ssid, guid, record, event_id=12013):
     return f"""<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
     <System><EventID>{event_id}</EventID><EventRecordID>{record}</EventRecordID>
-    <TimeCreated SystemTime="2026-12-07T07:00:00.1234567Z"/></System>
+    <TimeCreated SystemTime="2025-01-01T07:00:00.1234567Z"/></System>
     <EventData><Data Name="SSID">{ssid}</Data><Data Name="DeviceGuid">{guid}</Data>
     <Data Name="ErrorCode">0x525</Data><Data Name="User">example-sensitive-identity</Data></EventData>
     </Event>"""
@@ -88,6 +88,110 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(diagnosis.status, NetStatus.UNKNOWN)
         read.assert_not_called()
 
+    def test_whut_wlan_can_redirect_to_portal_even_when_tcp_succeeds(self):
+        sample = Diagnosis(status=NetStatus.OK, interface_guid=GUID, ssid="WHUT-WLAN",
+                           ipv4="192.0.2.9", dns_ok=True, internet_ok=True, evidence={"if_index": 17})
+        with (patch.object(diagnose, "verify_public", return_value=False),
+              patch.object(diagnose, "_same_wlan", return_value=True),
+              patch.object(diagnose, "_portal_probe", return_value="http://example.invalid/login") as portal):
+            self.assertFalse(diagnose.diagnose_https(sample, "WHUT-WLAN"))
+        portal.assert_called_once_with(interface_index=17, source_ip="192.0.2.9")
+        self.assertEqual(sample.status, NetStatus.PORTAL)
+        self.assertFalse(sample.evidence["https_ok"])
+
+    def test_portal_probe_discards_network_change_and_never_discloses_redirect(self):
+        sample = Diagnosis(status=NetStatus.OK, interface_guid=GUID, ssid="WHUT-WLAN",
+                           ipv4="192.0.2.9", evidence={"if_index": 17})
+        with (patch.object(diagnose, "verify_public", return_value=False),
+              patch.object(diagnose, "_same_wlan", side_effect=[True, False]),
+              patch.object(diagnose, "_portal_probe", return_value="http://example.invalid/?token=private")):
+            self.assertIsNone(diagnose.diagnose_https(sample, "WHUT-WLAN"))
+        self.assertEqual(sample.status, NetStatus.UNKNOWN)
+        self.assertNotIn("private", str(sample))
+
+
+class AutoJoinEvidenceTests(unittest.TestCase):
+    def event(self, event_id, record, guid=GUID, **data):
+        fields = "".join(f'<Data Name="{name}">{value}</Data>' for name, value in data.items())
+        return f"""<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+            <System><EventID>{event_id}</EventID><EventRecordID>{record}</EventRecordID>
+            <TimeCreated SystemTime="2025-01-02T00:00:{record:02d}.1234567Z"/></System>
+            <EventData><Data Name="InterfaceGuid">{guid}</Data>{fields}</EventData></Event>"""
+
+    def setUp(self):
+        self.auto = {"SSID": "Fallback", "ConnectionMode": "使用配置文件自动连接"}
+        self.wlan = (self.event(8001, 13, **self.auto) + self.event(8000, 12, **self.auto)
+                     + self.event(8003, 11, SSID=SSID, ReasonCode=0))
+        self.local_only = self.event(4042, 14, Family=0, Capability=1, CapabilityChangeReason=5)
+
+    def check(self, link, ncsi, since=0):
+        with patch.object(events, "run_hidden", side_effect=[link, ncsi]):
+            return events.offline_auto_join("Fallback", GUID, SSID, since)
+
+    def test_driver_loss_auto_join_and_local_only_must_match_one_interface(self):
+        other = self.event(8001, 18, OTHER, SSID="Unrelated", ConnectionMode="manual")
+        self.assertEqual(self.check(other + self.wlan, self.local_only), 13)
+        self.assertIsNone(self.check(self.wlan, self.local_only.replace(GUID, OTHER)))
+        self.assertIsNone(self.check(self.wlan, self.local_only, since=2000000000))
+
+    def test_failed_automatic_campus_join_can_precede_offline_windows_fallback(self):
+        attempt = {"SSID": SSID, "ConnectionMode": self.auto["ConnectionMode"]}
+        link = (self.event(8001, 13, **self.auto) + self.event(8000, 12, **self.auto)
+                + self.event(8002, 11, **attempt) + self.event(8000, 10, **attempt))
+        self.assertEqual(self.check(link, self.local_only), 13)
+        self.assertIsNone(self.check(link.replace(SSID, "Other"), self.local_only))
+        self.assertIsNone(self.check(link.replace("自动连接", "手动连接"), self.local_only))
+        self.assertIsNone(self.check(link.replace(self.event(8000, 10, **attempt), ""), self.local_only))
+
+    def test_manual_selection_missing_event_or_non_driver_disconnect_blocks_recovery(self):
+        for link in (
+            self.wlan.replace("自动连接", "手动连接"),
+            self.wlan.replace("自动连接", "未知"),
+            self.wlan.replace('Name="ReasonCode">0', 'Name="ReasonCode">3'),
+            self.event(8000, 15, SSID="Manual") + self.wlan,
+            self.event(8001, 13, **self.auto),
+            "<invalid",
+        ):
+            self.assertIsNone(self.check(link, self.local_only))
+
+    def test_no_local_only_evidence_or_newer_internet_connection_blocks_recovery(self):
+        for ncsi in (
+            "",
+            self.event(4042, 10, Family=0, Capability=1, CapabilityChangeReason=5),
+            self.event(4042, 15, Family=0, Capability=2, CapabilityChangeReason=4) + self.local_only,
+            self.event(4042, 15, Family=1, Capability=2, CapabilityChangeReason=4) + self.local_only,
+        ):
+            self.assertIsNone(self.check(self.wlan, ncsi))
+
+    def test_local_state_refresh_after_probe_failure_preserves_offline_evidence(self):
+        refreshed = self.event(4042, 17, Family=0, Capability=1, CapabilityChangeReason=13)
+        self.assertEqual(self.check(self.wlan, refreshed + self.local_only), 13)
+        online = self.event(4042, 15, Family=0, Capability=2, CapabilityChangeReason=4)
+        self.assertIsNone(self.check(self.wlan, refreshed + online + self.local_only))
+        self.assertIsNone(self.check(self.wlan, refreshed))
+
+
+class StatePersistenceTests(unittest.TestCase):
+    def test_temporary_file_lock_preserves_newest_retry_state_across_restart(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(state.paths, "data_dir", return_value=folder):
+            path = state.paths.state_path()
+            state.save({"retry": {"attempt": 1}})
+            original = state.atomic_write_json
+
+            def locked(filename, data):
+                if str(filename) == path:
+                    raise PermissionError("busy")
+                original(filename, data)
+
+            with patch.object(state, "atomic_write_json", side_effect=locked):
+                state.save({"retry": {"attempt": 3}, "native_portal_trial": {"status": "started"}})
+            restored = state.load()
+            self.assertEqual(restored["retry"]["attempt"], 3)
+            self.assertEqual(restored["native_portal_trial"]["status"], "started")
+            state.save({"retry": {"attempt": 0}})
+            self.assertEqual(state.load()["retry"]["attempt"], 0)
+            self.assertEqual([item.name for item in Path(folder).iterdir()], ["state.json"])
+
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -128,6 +232,21 @@ class RecoveryTests(unittest.TestCase):
         https.assert_called_once_with(2, "192.0.2.10")
         self.assertTrue(worker.next_attempt_ts > time.time())
         self.assertNotIn("last_recovery_ts", worker._st)
+
+    def test_skipped_renewal_does_not_spend_dhcp_budget_or_claim_a_repair(self):
+        worker = self.worker({**config.DEFAULTS, "_enforce_live_policy": True})
+        self.healthy.ssid = SSID
+        worker.incident_ts = time.time() - 30
+        with (patch.object(guard.policy, "permits", return_value=True),
+              patch.object(guard.diagnose, "diagnose", return_value=self.healthy),
+              patch.object(guard.diagnose, "verify_public", return_value=True),
+              patch.object(remedy, "renew_ip", return_value=remedy.RemedyResult(False, "renew_ip", reason="address_present")),
+              patch.object(worker, "_refresh_auth_time")):
+            worker._remediate(self.failure)
+        self.assertNotIn("last_verified_recovery_ts", worker._st)
+        self.assertEqual(worker.fault_attempts, {})
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertIn("attempt_skipped", [call.args[0] for call in journal.record.call_args_list])
 
     def test_limit_enters_cooldown_and_persists_across_daemon_restart(self):
         worker = self.worker()
@@ -278,6 +397,39 @@ class RecoveryTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_report_applies_the_same_gap_limit_as_live_acceptance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder, "logs")
+            logs.mkdir()
+            start = time.time() - 90
+            with (logs / "guard.log").open("w", encoding="utf-8") as output:
+                for offset, period in ((0, 10), (10, 10), (52, 120), (62, 10)):
+                    sample = {"kind": "sample", "time": start + offset, "interval_s": period,
+                              "run": "same-worker", "mode": "automatic", "status": "ok"}
+                    output.write(journal._MARKER + json.dumps(sample) + "\n")
+            with patch.object(journal.paths, "data_dir", return_value=folder):
+                report = journal.report(1)
+        self.assertEqual(report["max_sample_gap_s"], 42)
+        self.assertEqual(report["longest_continuous_seconds"], 10)
+
+    def test_cancelled_repairs_are_excluded_from_actual_attempt_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder, "logs")
+            logs.mkdir()
+            records = [
+                {"kind": "attempt", "id": "cancelled", "fault": "no_ip"},
+                {"kind": "attempt_skipped", "id": "cancelled", "fault": "no_ip"},
+                {"kind": "attempt", "id": "sent", "fault": "no_ip"},
+                {"kind": "result", "id": "sent", "verified": True},
+            ]
+            (logs / "guard.log").write_text("\n".join(
+                journal._MARKER + json.dumps({"time": time.time(), **row}) for row in records
+            ), encoding="utf-8")
+            with patch.object(journal.paths, "data_dir", return_value=folder):
+                report = journal.report(1)
+        self.assertEqual(report["automatic_attempts"], 1)
+        self.assertEqual(report["results"]["no_ip"]["verified_success_rate"], 1)
+
     def test_checkpoints_require_unrounded_continuous_observation_time(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
             evidence = Path(folder, "evidence")

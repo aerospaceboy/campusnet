@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 
-from . import events, ipcfg, probe, wlan
+from . import events, ipcfg, policy, probe, wlan
+
+# Bounded, reused workers. Each socket still gets the selected WLAN index and source IPv4.
+_PROBES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wlan-probe")
 
 
 class NetStatus(str, Enum):
@@ -68,15 +72,24 @@ class Diagnosis:
 def _internet_probe(
     targets: list[str], timeout: float, *, interface_index: int, source_ip: str,
 ) -> tuple[bool, int, str]:
-    failures = []
-    for target in targets:
+    def check(target: str) -> probe.ProbeResult:
         host, _, port_s = target.partition(":")
         port = int(port_s) if port_s.isdigit() else 443
-        result = probe.tcp_probe(host, port, timeout, interface_index=interface_index, source_ip=source_ip)
+        return probe.tcp_probe(host, port, timeout, interface_index=interface_index, source_ip=source_ip)
+
+    if not targets:
+        return False, -1, "无可用探测目标"
+    first = check(targets[0])
+    if first.ok:
+        return True, first.latency_ms, f"{targets[0]} 可达"
+    failures = [f"{targets[0]} {first.detail}"]
+    # Only query the other endpoints after the normal fast path fails.
+    remaining = list(_PROBES.map(check, targets[1:]))
+    for target, result in zip(targets[1:], remaining):
         if result.ok:
             return True, result.latency_ms, f"{target} 可达"
         failures.append(f"{target} {result.detail}")
-    return False, -1, "，".join(failures) or "无可用探测目标"
+    return False, -1, "，".join(failures)
 
 
 def _dns_probe(cfg: dict, adapter: ipcfg.AdapterInfo, source_ip: str) -> bool:
@@ -146,6 +159,17 @@ def diagnose(cfg: dict) -> Diagnosis:
             result.status = NetStatus.OFF_TARGET
             result.detail = f"当前连接 {state.ssid}，配置禁止切换至 {target}"
             return result
+        if cfg.get("fallback_ssid") and cfg.get("interface_guid"):
+            # The failover round performs one confirmed scan after the failure threshold.
+            # A stale cached list must not suppress the round or authorize a connection.
+            if state.connected:
+                result.status = NetStatus.WRONG_SSID
+                result.detail = f"当前连接 {state.ssid}，目标为 {target}"
+            else:
+                result.status = NetStatus.WIFI_DISCONNECTED
+                result.detail = f"{adapter.name} 未连接，等待双网扫描确认可用网络"
+                _record_auth_failure(result, target)
+            return result
         visible = wlan.is_ssid_visible(target, adapter.name)
         if visible is None:
             result.detail = f"无法确认 {target} 在 {adapter.name} 上可见"
@@ -174,13 +198,20 @@ def diagnose(cfg: dict) -> Diagnosis:
     if not targets:
         result.detail = "未配置公网 TCP 探测目标"
         return result
-    result.gateway_ok = probe.ping(result.gateway, source_ip=result.ipv4) if result.gateway else None
-    result.dns_ok = _dns_probe(cfg, adapter, result.ipv4)
+    gateway = _PROBES.submit(probe.ping, result.gateway, source_ip=result.ipv4) if result.gateway else None
+    dns = _PROBES.submit(_dns_probe, cfg, adapter, result.ipv4)
     result.internet_ok, result.latency_ms, detail = _internet_probe(
         targets, float(cfg.get("probe_timeout", 4)), interface_index=adapter.if_index, source_ip=result.ipv4,
     )
+    https = None
     if not result.internet_ok:
+        if cfg.get("_enforce_live_policy"):
+            https = _PROBES.submit(probe.verify_https, adapter.if_index, result.ipv4)
         result.portal_url = _portal_probe(interface_index=adapter.if_index, source_ip=result.ipv4)
+    result.gateway_ok = gateway.result() if gateway else None
+    result.dns_ok = dns.result()
+    if https:
+        result.evidence["https_ok"] = https.result()
 
     current = wlan.query(target, state.interface_guid)
     current_adapter = ipcfg.wlan_adapter(state.interface_guid)
@@ -190,6 +221,7 @@ def diagnose(cfg: dict) -> Diagnosis:
         or current_adapter.if_index != adapter.if_index or result.ipv4 not in current_adapter.ipv4
     ):
         result.detail = "探测期间目标 WLAN 的连接或 IP 配置发生变化，结果作废"
+        result.evidence.pop("https_ok", None)
         result.gateway_ok = result.dns_ok = result.internet_ok = None
         result.latency_ms = -1
         result.portal_url = ""
@@ -200,7 +232,7 @@ def diagnose(cfg: dict) -> Diagnosis:
         result.detail = detail
     elif result.portal_url:
         result.status = NetStatus.PORTAL
-        result.detail = f"流量被重定向到认证门户：{result.portal_url}"
+        result.detail = "流量被重定向到认证门户"
     elif not result.internet_ok and not result.gateway and adapter.dhcp_enabled:
         result.status = NetStatus.NO_IP
         result.detail = "目标接口启用了 DHCP，已持有 IPv4，但没有 IPv4 默认网关"
@@ -224,6 +256,73 @@ def verify_public(result: Diagnosis, ssid: str) -> bool:
     if not result.healthy or not result.interface_guid or not probe.verify_https(index, result.ipv4):
         return False
     return _same_wlan(result, ssid)
+
+
+def associated_https(sample: Diagnosis) -> bool | None:
+    """Check HTTPS only while the same interface, association and IPv4 remain selected."""
+    sample.evidence.pop("no_ipv4", None)
+    if not sample.ssid or not sample.interface_guid:
+        return None
+    adapter = ipcfg.wlan_adapter(sample.interface_guid)
+    if not adapter.found or not adapter.if_index or adapter.if_index != sample.evidence.get("if_index"):
+        return None
+    if not adapter.ipv4:
+        current = wlan.query(sample.ssid, sample.interface_guid)
+        confirmed = ipcfg.wlan_adapter(sample.interface_guid)
+        if (not sample.ipv4 and current.connected and not current.error and current.ssid == sample.ssid
+                and current.interface_guid == sample.interface_guid and confirmed.found
+                and confirmed.if_index == adapter.if_index and not confirmed.ipv4):
+            sample.evidence["no_ipv4"] = True
+        return None
+    if sample.ipv4 and sample.ipv4 not in adapter.ipv4:
+        return None
+    sample.ipv4 = sample.ipv4 or adapter.ipv4[0]
+    if not _same_wlan(sample, sample.ssid):
+        return None
+    ok = probe.verify_https(adapter.if_index, sample.ipv4)
+    return ok if _same_wlan(sample, sample.ssid) else None
+
+
+def crosscheck_failure(result: Diagnosis, cfg: dict) -> None:
+    """A failed TCP endpoint or single DNS test name alone must not force a switch."""
+    if (result.status not in (NetStatus.UPSTREAM_DOWN, NetStatus.DNS_FAIL, NetStatus.LINK_FAIL, NetStatus.PORTAL,
+                              NetStatus.NO_IP, NetStatus.AUTH_FAILED)
+            or not result.ipv4 or not result.evidence.get("if_index") or result.ssid != cfg.get("ssid")):
+        return
+    verified = result.evidence.get("https_ok")
+    if verified is None:
+        verified = associated_https(result)
+    result.evidence["https_ok"] = verified
+    if verified and result.dns_ok is False:
+        adapter = ipcfg.wlan_adapter(result.interface_guid)
+        if adapter.if_index != result.evidence["if_index"] or result.ipv4 not in adapter.ipv4:
+            verified = None
+        else:
+            result.dns_ok = _dns_probe({**cfg, "dns_test_domain": "example.com"}, adapter, result.ipv4)
+            if not _same_wlan(result, result.ssid):
+                verified = None
+    if verified is None:
+        result.status = NetStatus.UNKNOWN
+        result.evidence["https_ok"] = None
+        result.detail = "公网复核期间无线接口或 IPv4 发生变化"
+    elif verified and result.dns_ok:
+        result.status = NetStatus.OK
+        result.portal_url = ""
+        result.detail = "目标网卡的 DNS 和公网 HTTPS 复核通过"
+    elif not verified and result.internet_ok and result.ssid == policy.PORTAL_SSID:
+        _check_blocked_portal(result)
+
+
+def _check_blocked_portal(result: Diagnosis) -> None:
+    portal = _portal_probe(interface_index=result.evidence["if_index"], source_ip=result.ipv4)
+    if not _same_wlan(result, result.ssid):
+        result.status = NetStatus.UNKNOWN
+        result.evidence["https_ok"] = None
+        result.detail = "门户复核期间无线接口或 IPv4 发生变化"
+    elif portal:
+        result.status = NetStatus.PORTAL
+        result.portal_url = portal
+        result.detail = "公网 HTTPS 失败，检测到认证门户"
 
 
 def _same_wlan(result: Diagnosis, ssid: str) -> bool:
@@ -253,5 +352,7 @@ def diagnose_https(result: Diagnosis, ssid: str) -> bool | None:
     result.detail = "目标 WLAN 的 TCP 和 DNS 可达，但公网 HTTPS 未通过复验"
     if result.evidence.get("onex"):
         _record_auth_failure(result, ssid)
-    return False
+    elif ssid == policy.PORTAL_SSID and result.ssid == ssid and result.ipv4 and result.evidence.get("if_index"):
+        _check_blocked_portal(result)
+    return result.evidence["https_ok"]
 

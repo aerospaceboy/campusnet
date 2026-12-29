@@ -114,8 +114,18 @@ def _probe_text(value: bool | None, success: str, failure: str) -> str:
 
 
 def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
+    if cfg.get("fallback_ssid") and cfg.get("interface_guid"):
+        link = wlan.query(cfg["ssid"], cfg["interface_guid"])
+        if link.connected and not link.error and link.ssid == cfg["fallback_ssid"]:
+            cfg = {**cfg, "ssid": link.ssid}
     d = diagnose.diagnose(cfg)
-    verified = diagnose.diagnose_https(d, (cfg.get("ssid") or "").strip()) if verify else None
+    verified = None
+    if verify:
+        if d.healthy:
+            verified = diagnose.diagnose_https(d, (cfg.get("ssid") or "").strip())
+        else:
+            diagnose.crosscheck_failure(d, cfg)
+            verified = d.evidence.get("https_ok")
     print("=" * 56)
     print(f"状态      : {d.text} ({d.status.value})")
     print(f"说明      : {d.detail}")
@@ -137,12 +147,48 @@ def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
 def cmd_status(cfg: dict) -> int:
     st = state.load()
     retry = st.get("retry", {})
+    active = retry.get("ssid") or cfg.get("ssid")
+    if cfg.get("fallback_ssid"):
+        print(f"当前监测: {active}   首选: {cfg.get('ssid')}   备用: {cfg['fallback_ssid']}")
+        switching = policy.permits_failover(cfg.get("ssid", ""), cfg["fallback_ssid"], cfg.get("interface_guid", ""))
+        print(f"故障切换许可: {'已启用' if switching else '已关闭'}")
+        pending = retry.get("failover", {})
+        if switching and st.get("mode") == "automatic" and pending.get("phase") == "recheck":
+            due = events.utc_to_local_str(pending["next_check_ts"])
+            print(f"双网轮流复验: 第 {pending['recheck_round']} 轮，退避 {pending['recheck_delay_s']} 秒，"
+                  f"预计 {due} 检查 {pending['next_ssid']}")
+        if last_switch := st.get("last_verified_failover"):
+            print(f"最近通过 HTTPS 复验的切换: {last_switch['ssid']}，{events.utc_to_local_str(last_switch['time'])}")
+        if scan := st.get("last_scan"):
+            print(f"最近守护扫描: {events.utc_to_local_str(scan['started_ts'])}  {scan['status']}  {scan['duration_s']:.3f} 秒")
+            if scan.get("error_code") is not None:
+                print(f"扫描错误码: {scan['error_code']}")
+            for name, network in scan["networks"].items():
+                if network is None:
+                    summary = "未确认"
+                elif not network["visible"]:
+                    summary = "未发现"
+                else:
+                    available = "可连接" if network["connectable"] else "暂不可连接"
+                    summary = f"{available}，信号 {network['signal']}%，接入点 {network['access_points']} 个"
+                print(f"  {name}  {summary}")
+        trial_id = policy.portal_trial_id(cfg.get("interface_guid", ""))
+        trial = st.get("native_portal_trial", {})
+        if trial_id and trial.get("id") != trial_id:
+            print("WHUT-WLAN 无感认证实测: 等待一次自然故障")
+        elif trial_id and trial.get("qualified"):
+            print("WHUT-WLAN 无感认证: 实网验证通过，每次故障最多尝试一次")
+        elif trial:
+            trial_status = {"verified": "公网 HTTPS 通过", "failed": "未验证公网", "started": "已开始，结果待核查"}
+            print(f"WHUT-WLAN 无感认证实测: {trial_status.get(trial.get('status'), '未知')}")
     print(f"上次模式: {st.get('mode', '未知')}   接口: {st.get('last_interface', '未知')}")
     print(f"上次状态: {st.get('last_status') or '未知'}   检查时间: {events.utc_to_local_str(st.get('last_sample_ts'))}")
     print(f"记录 PID: {st.get('pid') or '未知'}")
     print(f"累计掉线: {st.get('drop_count', 0)} 次")
     print(f"累计检测: {st.get('total_checks', 0)} 次")
-    print(f"最近认证: {events.utc_to_local_str(st.get('last_auth_ts') if st.get('last_auth_guid') else None)}")
+    auth_ssid = st.get("last_auth_ssid", None if cfg.get("fallback_ssid") else active)
+    auth_ts = st.get("last_auth_ts") if st.get("last_auth_guid") and auth_ssid == active else None
+    print(f"最近认证: {events.utc_to_local_str(auth_ts)}")
     print(f"最近通过 HTTPS 复验的修复: {events.utc_to_local_str(st.get('last_verified_recovery_ts'))}")
     print(f"最近修复轮次: {retry.get('attempt', 0)}")
     if retry.get("fault_attempts"):
@@ -150,10 +196,12 @@ def cmd_status(cfg: dict) -> int:
     if (retry.get("next_ts") or 0) > time.time():
         print(f"自动修复退避截止: {events.utc_to_local_str(retry['next_ts'])}")
     print(f"待人工处理凭据: {'是' if retry.get('operator_required') else '否'}")
-    print("获准自动恢复的故障: " + (", ".join(policy.current()["enabled_faults"]) or "无（纯观察）"))
+    approved = policy.current()
+    active_faults = approved["enabled_faults"] if approved.get("ssid") == active else []
+    print("当前 SSID 获准修复的故障: " + (", ".join(active_faults) or "无"))
     attention = (st.get("open_incident") or {}).get("attention")
     outside_target = st.get("last_status") in (diagnose.NetStatus.WRONG_SSID.value, diagnose.NetStatus.OFF_TARGET.value)
-    if attention and (not outside_target or attention.get("reason") == "credentials"):
+    if attention and (not outside_target or st.get("offline_auto_join") or attention.get("reason") == "credentials"):
         print(f"告警 {attention['message']}")
     stop_marker = Path(paths.data_dir(), "stopped.flag")
     if stop_marker.is_file():
@@ -227,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launch-token", type=uuid.UUID, help=argparse.SUPPRESS)
     parser.add_argument("--supervisor-pid", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--observe-now", action="store_true", help="清空实际自动恢复许可")
+    parser.add_argument("--enable-failover", action="store_true", help="允许配置中的两个 SSID 在指定 WLAN 网卡上故障切换")
+    parser.add_argument("--arm-native-portal-trial", action="store_true", help="确认校方绑定后安排一次实测，通过后启用自动恢复")
     parser.add_argument("--enable-verified", type=Path, metavar="EVIDENCE", help="从真实验收目录启用指定故障")
     parser.add_argument("--enable-fault", action="append", default=[], choices=["wifi_disconnected", "no_ip"])
     parser.add_argument("--set-cred", action="store_true", help="保存账号密码到凭据管理器")
@@ -245,6 +295,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.observe_now:
         policy.observe()
         print("已切换为纯观察")
+        return 0
+    if args.enable_failover:
+        cfg = config_mod.load()
+        try:
+            policy.enable_failover(cfg.get("ssid", ""), cfg.get("fallback_ssid", ""), cfg.get("interface_guid", ""))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print("已启用双网故障切换")
+        return 0
+    if args.arm_native_portal_trial:
+        cfg = config_mod.load()
+        guid = cfg.get("interface_guid", "")
+        try:
+            if not guid:
+                raise ValueError("无感认证实测需要指定 WLAN 接口 GUID")
+            if not wlan.open_profile_with_stable_mac(guid, policy.PORTAL_SSID):
+                raise ValueError("请确认 WHUT-WLAN 的 Windows 配置存在，且关闭随机硬件地址")
+            policy.arm_portal_trial(cfg.get("ssid", ""), cfg.get("fallback_ssid", ""), guid)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print("已安排一次 WHUT-WLAN 无感认证自然故障实测")
         return 0
     if args.enable_verified:
         try:

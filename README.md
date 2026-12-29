@@ -1,84 +1,112 @@
 # CampusNetGuard
 
-在 Windows 上观察并恢复武汉理工大学 `WHUT-1X` 的 IPv4 连通性。当前机器使用用户级 WPA2-Enterprise，外层 PEAP，内层 MSCHAPv2。程序通过 Windows 已保存的无线配置发起正常认证，使用同一无线接口验证公网恢复。
+Windows 校园网守护工具，支持武汉理工大学 **WHUT-WLAN** 和 **WHUT-1X**。它在指定的无线网卡上检查公网是否可用。开启双网切换后，当前网络失效时会尝试另一条，只有通过同一接口的 HTTPS 验证才确认恢复。健康连接会继续使用，包括已经恢复上网的备用网。
 
-## Windows x64 软件包
+**[下载 v1.2.0 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.0/CampusNetGuard-1.2.0-windows-x64.zip)** · [SHA-256](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.0/CampusNetGuard-1.2.0-windows-x64.sha256) · [更新与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
 
-解压 Windows ZIP 到自己可写的固定目录，保持 `CampusNetGuard.exe` 与 `_internal` 同目录。软件包包含 Python 运行时和托盘依赖。需要 Windows x64、PowerShell 5.1 及以上，以及已经保存的目标 Wi-Fi 配置。默认目标为 `WHUT-1X`，其他 SSID 可通过 `config.json` 修改。
+本项目由社区维护，与学校无隶属关系。需具备合法校园网使用权限，并在 Windows 中保存目标网络配置。程序沿用 Windows 认证和证书验证。校方要求重新输入凭据或处理账号状态时，可能仍需人工操作。
 
-先在解压目录进行只读检查。
+## 安装与首次检查
+
+需要 Windows x64、Windows PowerShell 5.1 和可用的无线网卡。推荐下载上方 Windows 包，内含 Python 运行时。GitHub 自动提供的 Source code 压缩包适合开发者。
+
+1. 将 ZIP 和校验文件放在同一文件夹。在该文件夹打开 PowerShell，核对文件完整性。发行文件未做代码签名。
+
+```powershell
+$file = 'CampusNetGuard-1.2.0-windows-x64'
+$expected = ((Get-Content -LiteralPath ".\$file.sha256" -Raw) -split '\s+')[0]
+if ((Get-FileHash -LiteralPath ".\$file.zip" -Algorithm SHA256).Hash -ne $expected) {
+    throw 'SHA-256 mismatch'
+}
+```
+
+2. 把 ZIP 完整解压到固定目录，保留 `_internal`、程序和脚本的相对位置。在解压后的程序目录执行预检。以下命令不会切换网络。默认目标为 `WHUT-1X`，当前连接其他网络时，诊断可能显示未连接目标。
 
 ```powershell
 .\CampusNetGuard.exe --version
-.\CampusNetGuard.exe --diagnose --verify
 .\install.ps1 -ValidateOnly
+.\CampusNetGuard.exe --diagnose --verify
 ```
 
-通过检查后，在管理员 PowerShell 中运行安装命令。安装默认启动观察模式。直接运行 `CampusNetGuard.exe --observe` 可在当前用户会话临时观察。
-
-发布内容、迁移步骤和构建命令见 [1.1.0 发布说明](RELEASE.md)。源码按 [MIT](LICENSE) 授权。
-
-## 从源码安装
-
-源码运行需要 Python 3.9 或更高版本，使用项目内独立的 `.venv`。从源码或解压的软件目录运行以下安装命令。
+3. 以日常使用校园网的同一位 Windows 用户打开管理员 PowerShell，在程序目录运行安装脚本。**默认安装为观察模式**，只采样、记录和告警。仅想临时观察可直接运行 `.\CampusNetGuard.exe --observe`。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+.\install.ps1
+.\CampusNetGuard.exe --status
 ```
 
-默认注册观察模式。该模式采集无线状态、认证事件和公网探测。正式模式由 `install.ps1 -EnableRecovery` 启动，且只接受已通过实网复核的故障许可。任务在配置所属的 Windows 用户登录后等待 15 秒再启动。当前方案以已经登录的用户会话为前提。
+安装器注册 `CampusNetGuard` 和 `CampusNetGuardKeeper`。当前用户登录后约 15 秒启动，锁屏可继续运行。注销、睡眠及开机后尚未登录期间不提供后台联网保障。唤醒后会重新检测。托盘正常退出会保留停止标记，异常退出由监督程序处理。
 
-任务计划程序运行 `CampusNetGuard` 和独立的 `CampusNetGuardKeeper`。两者相互复查，启动监督程序负责拉起工作进程。后台线程卡死或启动监督进程丢失时，工作进程结束，由监督任务重新接管。托盘正常退出创建停止标记，独立看守会尊重该标记。计划任务使用忽略并发实例策略，程序也用 Windows 命名互斥体保护同一用户会话。
+## 启用双网切换
 
-## 常用命令
+先分别通过 Windows 正常连接并保存两个网络，确认都能独立上网。切换会改变当前无线连接，可能中断依赖该链路的 SSH、VPN 或下载。请在允许切换时启用。首次安装只观察单网，旧版升级也不会自动获得双网许可。
+
+在程序目录打开管理员 PowerShell。以下示例将 `WHUT-WLAN` 设为首选，将 `WHUT-1X` 设为备用。输入本机实际的无线网卡名称，脚本会在本机读取其 GUID。请勿公开配置文件或命令输出。
 
 ```powershell
-$app = ".\CampusNetGuard.exe"
-& $app --status
-& $app --observe-now
-& $app --diagnose --verify
-& $app --auth-report
-& $app --report 24
-& $app --report 72
-Get-ScheduledTask -TaskName CampusNetGuard -TaskPath '\'
+Get-NetAdapter -Physical | Select-Object Name, Status
+$name = Read-Host 'Wi-Fi adapter name'
+$wifi = @(Get-NetAdapter -Physical | Where-Object { $_.Name -eq $name })
+if ($wifi.Count -ne 1) { throw 'Select exactly one Wi-Fi adapter' }
+$path = Join-Path $env:ProgramData 'CampusNetGuard\config.json'
+$cfg = Get-Content -LiteralPath $path -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json
+$cfg | Add-Member -NotePropertyMembers @{
+    ssid = 'WHUT-WLAN'
+    fallback_ssid = 'WHUT-1X'
+    interface_guid = ([guid]$wifi[0].InterfaceGuid).ToString('B').ToUpperInvariant()
+} -Force
+$cfg | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $path -Encoding UTF8 -ErrorAction Stop
+.\CampusNetGuard.exe --diagnose --verify
+if ($LASTEXITCODE -ne 0) { throw 'Verify the selected Wi-Fi before enabling recovery' }
+.\CampusNetGuard.exe --enable-failover
+if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
+.\install.ps1 -EnableRecovery
+.\CampusNetGuard.exe --status
 ```
 
-源码运行时，将 `CampusNetGuard.exe` 替换为 `.venv\Scripts\python.exe -B main.py`。状态命令显示最近采样、PID、运行模式、停止原因和是否需要人工处理凭据。诊断命令只发送探测请求，`--verify` 追加 HTTPS 证书、主机名和响应校验。认证命令只导出白名单配置和 Windows 事件号、时间、错误码。运行报告按滚动日志汇总观察时长、采样间隔、故障、动作、用时和经过 HTTPS 验证的成功率。
+查看状态中的故障切换许可和最近采样模式。旧配置如曾手动关闭 `automatic_recovery` 或 `enforce_ssid`，需明确将两者恢复为 `true` 才能启用切换。更改网络顺序或更换网卡后需要重新授权。运行中修改配置后，重新运行相应模式的安装命令加载配置。
 
-配置、状态与日志位于 `C:\ProgramData\CampusNetGuard`。日志使用轮转文件 `logs\guard.log`，默认 5 MiB 每份，保留 5 个备份。认证账号、密码、事件中的身份字段和无线配置原始 XML 均无需由守护程序持有。Windows 自行管理原生 EAP 凭据。历史网页门户功能在守护流程中只报告状态，旧的 `--set-cred` 与 `--clear-cred` 针对历史网页门户凭据。
-
-运行时每 30 分钟检查一次连续采样时长。达到 24、72、168、336 或 720 小时后，快照自动保存在数据目录的 `evidence\observation-<小时>h.json`。进程重启、休眠、暂停或长采样间隔会结束当前连续段。脱敏认证事件和资源计数按月归档，真实掉线的证据链写入 `evidence\incidents`。
-
-使用托盘「关闭自动修复，切换纯观察」或 `--observe-now` 即时清空恢复许可。同一进程会继续采样。恢复正式运行时，用 `main.py --enable-verified <真实验收目录> --enable-fault no_ip --enable-fault wifi_disconnected` 导入对应的实网证据。
-
-## 故障处理
-
-| 判定 | 判断依据 | 自动模式动作 |
-|---|---|---|
-| `wifi_disconnected` / `wrong_ssid` | 目标 WLAN 未连接或连接其他网络，且目标 SSID 可见 | 通过指定网卡连接现有 WLAN 配置 |
-| `auth_failed` | 同一 SSID 和 GUID 的近期事件 12013，且其后无认证成功记录 | 触发一次原生认证。明确的凭据错误在失败后进入待人工处理状态 |
-| `no_ip` | 已关联目标 SSID，缺少可用 IPv4，或 DHCP 启用且公网失败并缺少默认路由 | 该接口直接续约，必要时重连后再续约 |
-| `dns_fail` | 指定 WLAN 的 DNS 查询失败 | 尝试该接口 DHCP 续约 |
-| `upstream_down` / `portal` | DNS 通过而公网 TCP 失败，或检测到门户 | 记录并继续观察 |
-| `link_fail` | 网关、DNS 和公网 TCP 均未证实可达 | 在同一接口上逐步尝试重连和续约 |
-| `off_target` / `unknown` | 缺少目标、状态或接口证据 | 保持现有连接 |
-
-故障表的动作描述恢复逻辑。正式部署仅许可已验证的 `wifi_disconnected` 和缺少可用 IPv4 的 `no_ip`。其他状态继续观察，出口失败放缓探测。处理前复查，网卡已关联或已恢复 IPv4 时跳过相应动作。每次动作后重新确认原 GUID，并通过绑定 WLAN 的公网 HTTPS 复验才记录修复成功。
-
-新配置的默认采样为 10 秒，连续 2 次异常后尝试处理。现有配置继续使用自身的采样间隔和阈值。重试状态跨进程保存，默认每轮最多 3 次，指数退避，达到上限后冷却 15 分钟。凭据错误在原生重试失败后进入人工处理状态，采样继续，恢复正常后自动清除。检测到系统从休眠恢复时立即执行诊断。多无线网卡无法唯一确定目标时，请用 `Get-NetAdapter | Format-Table Name,InterfaceGuid` 核实并设置 `interface_guid`。
-
-## 卸载
+**随时撤销**可在托盘选择“关闭自动修复，切换纯观察”，或执行以下命令。它会清空切换、直接修复及无感认证试验许可，继续采样。
 
 ```powershell
-.\uninstall.ps1 -WhatIf
-.\uninstall.ps1
+.\CampusNetGuard.exe --observe-now
 ```
 
-默认仅停止并注销本项目的计划任务和匹配的进程。可用 `-PurgeData` 删除运行配置和证据，`-RemoveLegacyCredential` 删除历史网页凭据。Windows 的 WLAN 配置和 EAP 凭据由 Windows 管理。
+## 掉线时会发生什么
 
-本轮 Wi-Fi 断连、DHCP 租约丢失和原生认证的实际记录，见 [真实验收与运行记录](ACCEPTANCE.md)。
+| 情况 | 启用双网切换后的处理 |
+|---|---|
+| 无线已关联且有 IPv4，网页仍打不开 | 交叉核对网关、DNS、TCP、HTTPS、门户和 Windows 认证事件。单个探测目标失败会再复核。 |
+| 当前校园网失效 | 默认连续两次异常后复查，等待指定网卡的 Windows 扫描完成，再尝试另一条。若未恢复，原网络可用时尝试切回并复验。 |
+| 两条网都搜不到，或扫描失败 | 约 30 秒后重新扫描。超时和空结果分别记录，不用旧缓存判定不可见。 |
+| 只有一条可见但没有公网 | 继续寻找另一条。单条网络连接失败达到短期次数上限后，进入冷却，仍会重扫。 |
+| 两条都可见但都没有公网 | 按默认 10、20、40、80、120 秒的间隔轮流复验，此后上限为 120 秒。当前连接仍会采样，恢复后停止切换。 |
+| Windows 自动连上其他无公网 Wi-Fi | 仅在同一接口的自动连接事件、系统连通性记录和连续失败相互印证时尝试切回。手动选网、网络可用或证据不足时保持原连接。 |
+| 明确的凭据拒绝 | 暂停对被拒网络的重复认证并告警，检查 Windows 登录提示或联系学校网络服务。 |
 
-## 诊断与告警
+默认每 10 秒采样，健康期间约每 30 秒复核一次公网 HTTPS。探测绑定接口和 IPv4 源地址，校验证书、主机名及响应内容。接口或关联在操作中发生变化时，放弃原判断。服务端故障、接入点不可见、退避及认证要求可能使恢复超过 60 秒。
 
-WLAN 仍关联时，守护约每两分钟用实际 HTTPS 检查公网。HTTPS 失败会结合同一 SSID 和 GUID 的 Windows 认证事件判断原因。仅有 TCP 或 DNS 可达时，已有故障报告会继续保留直到 HTTPS 复验通过。凭据拒绝及持续未恢复等状态会显示在托盘和 `--status`，故障证据保存到本机。
+### 两项独立的可选许可
 
+- **直接重连和 DHCP 续约**需要本机对应网络、接口和故障类型的实网证据。用 `--enable-verified <证据目录> --enable-fault wifi_disconnected --enable-fault no_ip` 导入通过复核的项目。默认每次故障每类最多尝试 3 次。双网轮流复验独立计数。安装包不附带实网授权。
+- **WHUT-WLAN 无感认证试验**需要先确认学校已绑定该设备、无线配置符合要求且未启用随机硬件地址。启用双网后可执行 `.\CampusNetGuard.exe --arm-native-portal-trial`，等待下一次符合条件的自然门户故障。通过本机重新关联及 HTTPS 验证后，才允许以后每次故障最多一次该操作。程序不会代填网页登录表单。自然过期后的恢复仍待实测。
+
+## 状态、报告与隐私
+
+| 命令 | 用途 |
+|---|---|
+| `.\CampusNetGuard.exe --status` | 最近采样、运行模式、许可、扫描结果、下次复验和待处理告警 |
+| `.\CampusNetGuard.exe --diagnose --verify` | 对当前目标执行一次只读诊断与公网 HTTPS 验证 |
+| `.\CampusNetGuard.exe --auth-report` | 查看筛选后的无线配置字段和 Windows 认证事件 |
+| `.\CampusNetGuard.exe --report 24` | 汇总近 24 小时检测、故障、修复、扫描与复验，可替换为其他小时数 |
+| `Get-ScheduledTask -TaskName CampusNetGuard,CampusNetGuardKeeper` | 查看登录任务及监督任务 |
+
+配置、状态和证据默认保存在 `%ProgramData%\CampusNetGuard`。主日志每份默认 5 MiB，保留 5 个备份。认证事件、扫描及切换复验另按月归档，每次故障单独生成报告。连续采样达到 24 小时、72 小时、7 天、14 天、30 天后保存相应快照。运行数据保留在本机，长期使用请关注归档占用。
+
+公网探测会向配置的 DNS、公共 HTTPS 服务和门户检测端点发送联网请求。程序不会将本机报告、账号或网卡清单上传至 GitHub。Windows 管理原生 802.1X 凭据，日常使用无需在程序中输入密码。**请勿将原始日志、故障报告、认证输出、网卡 GUID、MAC、IP、个人 SSID 或配置截图贴到 Issue。** 反馈问题时只需提供程序版本、故障类别、脱敏错误码和复现步骤。
+
+## 升级与卸载
+
+升级前在旧目录运行 `.\uninstall.ps1 -WhatIf` 预览，再执行 `.\uninstall.ps1`。默认保留配置、许可、凭据和本机证据。将新包完整解压后在新目录安装。源码与打包版共用任务名，请勿并排注册。如需回退，按相同步骤重新安装保留的旧版本。
+
+[MIT 许可证](LICENSE) · [第三方组件](THIRD_PARTY_NOTICES.md) · [GitHub Releases](https://github.com/aerospaceboy/campusnet/releases)

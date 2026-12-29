@@ -5,14 +5,15 @@ from __future__ import annotations
 import copy
 import json
 import math
-
+import uuid
 
 from . import paths
 from .util import atomic_write_json
 
 DEFAULTS: dict = {
-    # 目标 SSID（WHUT-1X 为 802.1X 增强型，认证后 30 天免认证）
+    # 首次启动按单网观察。双网切换另需本机授权。
     "ssid": "WHUT-1X",
+    "fallback_ssid": "",
     # 多无线网卡且无法唯一确定目标时，可指定 Windows 接口 GUID。
     "interface_guid": "",
     # 轮询间隔（秒）
@@ -29,7 +30,7 @@ DEFAULTS: dict = {
     "enforce_ssid": True,
     # 凭据管理器条目名
     "credential_target": "CampusNetGuard/WHUT",
-    # 强制门户自动登录（当前网络无门户，默认关闭）
+    # 保留旧配置字段。守护程序不会向门户提交账号或密码。
     "portal": {"enabled": False},
     # 失败退避
     "backoff": {"initial": 10, "max": 120, "factor": 2, "attempts": 3, "cooldown": 900},
@@ -73,6 +74,22 @@ def _validated(cfg: dict) -> dict:
             raise ConfigurationError(f"{key} 必须是非空字符串")
     if cfg["interface_guid"] is not None and not isinstance(cfg["interface_guid"], str):
         raise ConfigurationError("interface_guid 必须是字符串或 null")
+    if not isinstance(cfg["fallback_ssid"], str):
+        raise ConfigurationError("fallback_ssid 必须是字符串")
+    for key in ("ssid", "fallback_ssid"):
+        cfg[key] = cfg[key].strip()
+        if len(cfg[key].encode("utf-8")) > 32:
+            raise ConfigurationError(f"{key} 超过 32 字节")
+    guid = (cfg["interface_guid"] or "").strip()
+    if guid:
+        try:
+            cfg["interface_guid"] = "{" + str(uuid.UUID(guid)).upper() + "}"
+        except ValueError as exc:
+            raise ConfigurationError("interface_guid 格式无效") from exc
+    else:
+        cfg["interface_guid"] = ""
+    if cfg["fallback_ssid"] and (cfg["ssid"] == cfg["fallback_ssid"] or not guid):
+        raise ConfigurationError("双网切换需要两个不同的 SSID 和指定无线接口 GUID")
     for key in ("automatic_recovery", "enforce_ssid"):
         if not isinstance(cfg[key], bool):
             raise ConfigurationError(f"{key} 必须是布尔值")

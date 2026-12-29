@@ -12,6 +12,7 @@ from xml.etree import ElementTree as ET
 from .util import run_hidden
 
 LOG = "Microsoft-Windows-WLAN-AutoConfig/Operational"
+NCSI_LOG = "Microsoft-Windows-NCSI/Operational"
 log = logging.getLogger("campusnet.events")
 AUTH_EVENTS = (12012, 12013)
 AUDIT_EVENTS = (8000, 8001, 8002, 8003, 12011, 12012, 12013, 12014)
@@ -43,22 +44,21 @@ def _number(value: str) -> int | None:
         return None
 
 
-def _parse(text: str, ssid: str, interface_guid: str) -> list[WlanEvent]:
+def _interface_records(text: str, interface_guid: str):
     if not text.strip():
-        return []
+        return
     text = text.lstrip("\ufeff").strip()
     if not text.startswith("<Events"):
         text = f"<Events>{text}</Events>"
     root = ET.fromstring(text)
     expected = interface_guid.strip("{}").casefold()
-    result = []
     for item in root:
         fields = {
             el.attrib.get("Name"): el.text or ""
             for el in item.findall("e:EventData/e:Data", _XML_NS)
         }
         current = fields.get("DeviceGuid", fields.get("InterfaceGuid", "")).strip("{}").casefold()
-        if fields.get("SSID") != ssid or current != expected:
+        if not expected or current != expected:
             continue
         system = item.find("e:System", _XML_NS)
         if system is None:
@@ -73,6 +73,14 @@ def _parse(text: str, ssid: str, interface_guid: str) -> list[WlanEvent]:
             timestamp = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
         except (ValueError, KeyError):
             continue
+        yield event_id, timestamp, record_id, fields
+
+
+def _parse(text: str, ssid: str, interface_guid: str) -> list[WlanEvent]:
+    result = []
+    for event_id, timestamp, record_id, fields in _interface_records(text, interface_guid):
+        if fields.get("SSID") != ssid:
+            continue
         explicit = fields.get("ExplicitCredentials", "").lower()
         result.append(WlanEvent(
             event_id, timestamp, record_id,
@@ -84,19 +92,76 @@ def _parse(text: str, ssid: str, interface_guid: str) -> list[WlanEvent]:
     return sorted(result, key=lambda event: (event.timestamp, event.record_id), reverse=True)
 
 
+def _event_xml(channel: str, ids: tuple[int, ...], limit: int) -> str:
+    selector = " or ".join(f"EventID={event_id}" for event_id in ids)
+    return run_hidden(
+        ["wevtutil", "qe", channel, f"/q:*[System[({selector})]]", f"/c:{limit}", "/rd:true", "/f:xml", "/e:Events"],
+        timeout=5, check=True,
+    )
+
+
 def query(ssid: str, interface_guid: str, ids: tuple[int, ...] = AUTH_EVENTS, *, limit: int = 100) -> list[WlanEvent] | None:
     if not ssid or not interface_guid:
         return None
-    selector = " or ".join(f"EventID={event_id}" for event_id in ids)
     try:
         # Event data is filtered by GUID and SSID after parsing, never logged.
-        xml = run_hidden(
-            ["wevtutil", "qe", LOG, f"/q:*[System[({selector})]]", f"/c:{limit}", "/rd:true", "/f:xml", "/e:Events"],
-            timeout=5, check=True,
-        )
-        return _parse(xml, ssid, interface_guid)
+        return _parse(_event_xml(LOG, ids, limit), ssid, interface_guid)
     except (OSError, subprocess.SubprocessError, ET.ParseError) as exc:
         log.debug("WLAN 事件查询不可用（%s）", type(exc).__name__)
+        return None
+
+
+def _automatic_attempt(records: list, ssid: str, terminal: int) -> bool:
+    if [row[0] for row in records[:2]] != [terminal, 8000]:
+        return False
+    for _, _, _, fields in records[:2]:
+        mode = fields.get("ConnectionMode", "").strip().casefold()
+        if fields.get("SSID") != ssid or mode not in ("使用配置文件自动连接", "automatic connection with a profile"):
+            return False
+    return True
+
+
+def offline_auto_join(ssid: str, interface_guid: str, managed: tuple[str, ...] | str, since: float) -> int | None:
+    """Require a matching driver drop or failed Windows auto-connect to a managed network."""
+    targets = (managed,) if isinstance(managed, str) else managed
+    if not ssid or not targets or ssid in targets or not interface_guid:
+        return None
+    try:
+        # Reverse chronological order. Any newer manual connection or new attempt invalidates the match.
+        xml = _event_xml(LOG, (8000, 8001, 8002, 8003), 32)
+        records = list(_interface_records(xml, interface_guid))
+        if len(records) < 3 or not _automatic_attempt(records, ssid, 8001):
+            return None
+        connected = records[0]
+        previous = records[2]
+        prior_ssid = previous[3].get("SSID")
+        if previous[1] < since or prior_ssid not in targets:
+            return None
+        driver_drop = previous[0] == 8003 and previous[3].get("ReasonCode") == "0"
+        if not driver_drop and not _automatic_attempt(records[2:], prior_ssid, 8002):
+            return None
+
+        # Check the most recent NCSI state of each address family for this association only.
+        latest = {}
+        ipv4_probe_failed = False
+        same_local_period = True
+        ncsi = _event_xml(NCSI_LOG, (4042,), 160)
+        for _, timestamp, _, fields in _interface_records(ncsi, interface_guid):
+            if timestamp < connected[1]:
+                continue
+            family = fields.get("Family")
+            latest.setdefault(family, fields)
+            # Passive refreshes can repeat "local" after an active probe failed.
+            # Never reuse that failure across a later Internet connection or reset.
+            if family == "0" and same_local_period:
+                same_local_period = fields.get("Capability") == "1"
+                if same_local_period and fields.get("CapabilityChangeReason") in ("5", "7"):
+                    ipv4_probe_failed = True
+        if not ipv4_probe_failed or latest.get("1", {}).get("Capability") == "2":
+            return None
+        return connected[2]
+    except (OSError, subprocess.SubprocessError, ET.ParseError) as exc:
+        log.debug("无法核对 Windows 自动连接事件（%s）", type(exc).__name__)
         return None
 
 

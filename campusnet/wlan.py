@@ -1,20 +1,27 @@
-"""无线接口状态查询。
-
-直接调用 wlanapi.dll，避免解析 netsh 的中文输出（语言环境变化即失效）。
-仅读取状态，不做任何认证绕过。
-"""
+"""无线接口状态查询和指定接口的网络扫描。"""
 
 from __future__ import annotations
 
 import ctypes
+import logging
+import queue
+import threading
+import time
 import uuid
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from xml.etree import ElementTree as ET
 
+from . import journal
+
+log = logging.getLogger("campusnet.wlan")
 wlan_interface_state_connected = 1
 
 WLAN_INTF_OPCODE_CURRENT_CONNECTION = 7
+WLAN_NOTIFICATION_SOURCE_ACM = 0x00000008
+ACM_SCAN_COMPLETE = 7
+ACM_SCAN_FAIL = 8
+_scan_lock = threading.Lock()
 
 
 class GUID(ctypes.Structure):
@@ -44,6 +51,47 @@ class WLAN_INTERFACE_INFO_LIST(ctypes.Structure):
 
 class DOT11_SSID(ctypes.Structure):
     _fields_ = [("uSSIDLength", wintypes.ULONG), ("ucSSID", ctypes.c_ubyte * 32)]
+
+
+class WLAN_NOTIFICATION_DATA(ctypes.Structure):
+    _fields_ = [
+        ("NotificationSource", wintypes.DWORD),
+        ("NotificationCode", wintypes.DWORD),
+        ("InterfaceGuid", GUID),
+        ("dwDataSize", wintypes.DWORD),
+        ("pData", ctypes.c_void_p),
+    ]
+
+
+WLAN_NOTIFICATION_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.POINTER(WLAN_NOTIFICATION_DATA), ctypes.c_void_p)
+
+
+class WLAN_AVAILABLE_NETWORK(ctypes.Structure):
+    _fields_ = [
+        ("strProfileName", wintypes.WCHAR * 256),
+        ("dot11Ssid", DOT11_SSID),
+        ("dot11BssType", wintypes.DWORD),
+        ("uNumberOfBssids", wintypes.ULONG),
+        ("bNetworkConnectable", wintypes.BOOL),
+        ("wlanNotConnectableReason", wintypes.DWORD),
+        ("uNumberOfPhyTypes", wintypes.ULONG),
+        ("dot11PhyTypes", wintypes.DWORD * 8),
+        ("bMorePhyTypes", wintypes.BOOL),
+        ("wlanSignalQuality", wintypes.ULONG),
+        ("bSecurityEnabled", wintypes.BOOL),
+        ("dot11DefaultAuthAlgorithm", wintypes.DWORD),
+        ("dot11DefaultCipherAlgorithm", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("dwReserved", wintypes.DWORD),
+    ]
+
+
+class WLAN_AVAILABLE_NETWORK_LIST(ctypes.Structure):
+    _fields_ = [
+        ("dwNumberOfItems", wintypes.DWORD),
+        ("dwIndex", wintypes.DWORD),
+        ("Network", WLAN_AVAILABLE_NETWORK * 1),
+    ]
 
 
 class WLAN_ASSOCIATION_ATTRIBUTES(ctypes.Structure):
@@ -106,6 +154,19 @@ else:
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
     ]
     _wlan.WlanGetProfile.restype = wintypes.DWORD
+    _wlan.WlanScan.argtypes = [wintypes.HANDLE, ctypes.POINTER(GUID), ctypes.POINTER(DOT11_SSID),
+                               ctypes.c_void_p, ctypes.c_void_p]
+    _wlan.WlanScan.restype = wintypes.DWORD
+    _wlan.WlanRegisterNotification.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, WLAN_NOTIFICATION_CALLBACK,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+    ]
+    _wlan.WlanRegisterNotification.restype = wintypes.DWORD
+    _wlan.WlanGetAvailableNetworkList.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(GUID), wintypes.DWORD, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(WLAN_AVAILABLE_NETWORK_LIST)),
+    ]
+    _wlan.WlanGetAvailableNetworkList.restype = wintypes.DWORD
 
 
 @dataclass
@@ -236,6 +297,166 @@ def is_ssid_visible(ssid: str, interface_name: str, timeout: int = 20) -> bool |
     return False
 
 
+@dataclass(frozen=True)
+class ScannedNetwork:
+    visible: bool = False
+    connectable: bool = False
+    signal: int | None = None
+    access_points: int = 0
+    reason_code: int | None = None
+
+
+@dataclass
+class ScanResult:
+    interface_guid: str
+    status: str
+    networks: dict[str, ScannedNetwork | None]
+    error_code: int | None = None
+    notification_code: int | None = None
+    network_count: int | None = None
+    started_ts: float = 0
+    duration_s: float = 0
+    scan_id: str = ""
+
+    def can_connect(self, ssid: str) -> bool:
+        network = self.networks.get(ssid)
+        return bool(self.status == "complete" and network and network.visible and network.connectable)
+
+
+def _read_scan(handle, guid: GUID, result: ScanResult) -> None:
+    data = ctypes.POINTER(WLAN_AVAILABLE_NETWORK_LIST)()
+    rc = _wlan.WlanGetAvailableNetworkList(handle, ctypes.byref(guid), 0, None, ctypes.byref(data))
+    if rc or not data:
+        result.status, result.error_code = "list_error", rc or None
+        return
+    try:
+        count = data.contents.dwNumberOfItems
+        entries = ctypes.cast(
+            ctypes.byref(data.contents, WLAN_AVAILABLE_NETWORK_LIST.Network.offset),
+            ctypes.POINTER(WLAN_AVAILABLE_NETWORK * count),
+        ).contents
+        targets = {name.encode("utf-8"): name for name in result.networks}
+        results = {name: ScannedNetwork() for name in targets.values()}
+        seen = set()
+        for entry in entries:
+            ssid = entry.dot11Ssid
+            if not entry.uNumberOfBssids or not 1 <= ssid.uSSIDLength <= 32:
+                continue
+            raw = bytes(ssid.ucSSID[:ssid.uSSIDLength])
+            seen.add(raw)
+            if raw not in targets:
+                continue
+            name = targets[raw]
+            candidate = ScannedNetwork(
+                visible=True, connectable=bool(entry.bNetworkConnectable),
+                signal=entry.wlanSignalQuality, access_points=entry.uNumberOfBssids,
+                reason_code=None if entry.bNetworkConnectable else entry.wlanNotConnectableReason,
+            )
+            # Windows can list the same SSID once for each compatible profile.
+            previous = results[name]
+            if not previous.visible or (candidate.connectable, candidate.signal) > (previous.connectable, previous.signal):
+                results[name] = candidate
+        result.networks = results
+        result.network_count = len(seen)
+        result.status = "complete"
+    finally:
+        _wlan.WlanFreeMemory(data)
+
+
+def _scan_once(guid: GUID, result: ScanResult, timeout: float) -> None:
+    if _wlan is None:
+        result.status = "api_unavailable"
+        return
+    terminal = queue.Queue(maxsize=1)
+    requested = False
+
+    @WLAN_NOTIFICATION_CALLBACK
+    def on_notification(pointer, context):
+        if not requested or not pointer:
+            return
+        data = pointer.contents
+        code = data.NotificationCode
+        if (data.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM or code not in (ACM_SCAN_COMPLETE, ACM_SCAN_FAIL)
+                or bytes(data.InterfaceGuid) != bytes(guid)):
+            return
+        reason = None
+        if code == ACM_SCAN_FAIL and data.pData and data.dwDataSize >= ctypes.sizeof(wintypes.DWORD):
+            reason = wintypes.DWORD.from_address(data.pData).value
+        try:
+            terminal.put_nowait((code, reason))
+        except queue.Full:
+            pass
+
+    handle, negotiated = wintypes.HANDLE(), wintypes.DWORD()
+    rc = _wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle))
+    if rc:
+        result.status, result.error_code = "open_error", rc
+        return
+    try:
+        rc = _wlan.WlanRegisterNotification(handle, WLAN_NOTIFICATION_SOURCE_ACM, False, on_notification, None, None, None)
+        if rc:
+            result.status, result.error_code = "register_error", rc
+            return
+        try:
+            requested = True
+            # A single undirected scan gives both targets the same discovery window.
+            rc = _wlan.WlanScan(handle, ctypes.byref(guid), None, None, None)
+            if rc:
+                result.status, result.error_code = "request_error", rc
+                return
+            try:
+                code, reason = terminal.get(timeout=timeout)
+            except queue.Empty:
+                result.status = "timeout"
+                return
+            result.notification_code = code
+            if code == ACM_SCAN_FAIL:
+                result.status, result.error_code = "scan_failed", reason
+                return
+            _read_scan(handle, guid, result)
+        finally:
+            # Unregister outside the callback. Keep its Python reference until the handle closes.
+            requested = False
+            _wlan.WlanRegisterNotification(handle, 0, False, WLAN_NOTIFICATION_CALLBACK(), None, None, None)
+    finally:
+        _wlan.WlanCloseHandle(handle, None)
+
+
+def scan_networks(
+    interface_guid: str, ssids: tuple[str, ...], *, timeout: float = 8.0,
+    run_id: str = "standalone", incident_id: str | None = None,
+) -> ScanResult:
+    """Wait for Windows to confirm a scan on this GUID, then archive only the requested SSIDs."""
+    result = ScanResult(interface_guid, "pending", dict.fromkeys(ssids), started_ts=time.time(), scan_id=uuid.uuid4().hex)
+    start = time.monotonic()
+    try:
+        guid = GUID.from_buffer_copy(uuid.UUID(interface_guid).bytes_le)
+        if not ssids or any(not 1 <= len(name.encode("utf-8")) <= 32 for name in ssids) or timeout <= 0:
+            raise ValueError("invalid WLAN scan parameters")
+        with _scan_lock:
+            _scan_once(guid, result, timeout)
+    except ValueError:
+        result.status = "invalid_request"
+    except OSError as exc:
+        result.status, result.error_code = "api_error", getattr(exc, "winerror", None) or exc.errno
+    result.duration_s = round(time.monotonic() - start, 3)
+    entry = {**asdict(result), "incident": incident_id, "time": result.started_ts}
+    journal.record("wlan_scan", run_id, **entry)
+    try:
+        journal.archive("wlan-scans", {"kind": "wlan_scan", "run": run_id, **entry})
+    except OSError:
+        log.exception("无法追加无线扫描归档，扫描结果已写入滚动日志")
+    return result
+
+
+def scan_ssid_visible(ssid: str, interface_guid: str, interface_name: str) -> bool | None:
+    """Compatibility entry point for callers checking a single network."""
+    if not interface_name:
+        return None
+    result = scan_networks(interface_guid, (ssid,))
+    return result.can_connect(ssid) if result.status == "complete" else None
+
+
 def profile_audit(interface_guid: str, profile_name: str) -> dict:
     """Request only ordinary profile XML and return an allowlist of non-secret fields."""
     if _wlan is None:
@@ -261,6 +482,7 @@ def profile_audit(interface_guid: str, profile_name: str) -> dict:
         allowlist = (
             "connectionMode", "authentication", "encryption", "useOneX", "authMode",
             "cacheUserData", "UseWinLogonCredentials", "PerformServerValidation", "FastReconnect",
+            "enableRandomization",
         )
         result = {key: fields[key][0] for key in allowlist if key in fields}
         result["eap_types"] = sorted({int(value) for value in fields.get("Type", []) if value.isascii() and value.isdigit()})
@@ -274,4 +496,10 @@ def profile_audit(interface_guid: str, profile_name: str) -> dict:
         if xml:
             _wlan.WlanFreeMemory(xml)
         _wlan.WlanCloseHandle(handle, None)
+
+
+def open_profile_with_stable_mac(interface_guid: str, ssid: str) -> bool:
+    profile = profile_audit(interface_guid, ssid)
+    return (profile.get("authentication", "").casefold() == "open"
+            and profile.get("enableRandomization", "").casefold() not in ("true", "1"))
 

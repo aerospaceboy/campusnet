@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 
 from . import paths
 from .util import atomic_write_json, read_json
 
 _SCENARIOS = {"wifi_disconnect": ("wifi_disconnected", "reconnect"), "dhcp_lease_loss": ("no_ip", "renew_ip")}
+PORTAL_SSID = "WHUT-WLAN"
 _MARKER = "campusnet.journal: AUDIT "
 
 
@@ -78,6 +80,39 @@ def permits(ssid: str, guid: str, fault: str) -> bool:
     return data.get("ssid") == ssid and data.get("interface_guid") == guid and fault in data["enabled_faults"]
 
 
+def permits_failover(primary: str, fallback: str, guid: str) -> bool:
+    return bool(
+        guid and primary and fallback and primary != fallback
+        and not Path(paths.data_dir(), "maintenance.flag").exists()
+        and current().get("failover") == {"primary": primary, "fallback": fallback, "interface_guid": guid}
+    )
+
+
+def enable_failover(primary: str, fallback: str, guid: str) -> None:
+    if not primary or not fallback or primary == fallback or not guid:
+        raise ValueError("双网切换需要两个不同的 SSID 和指定无线接口 GUID")
+    approved = current()
+    approved["failover"] = {"primary": primary, "fallback": fallback, "interface_guid": guid}
+    atomic_write_json(_path(), approved)
+
+
+def portal_trial_id(guid: str) -> str:
+    trial = current().get("native_portal_trial", {})
+    if trial.get("ssid") == PORTAL_SSID and trial.get("interface_guid") == guid:
+        return trial.get("id", "")
+    return ""
+
+
+def arm_portal_trial(primary: str, fallback: str, guid: str) -> str:
+    if PORTAL_SSID not in (primary, fallback) or not permits_failover(primary, fallback, guid):
+        raise ValueError("无感认证实测需要已授权的双网配置和指定 WLAN 接口")
+    approved = current()
+    trial_id = uuid.uuid4().hex
+    approved["native_portal_trial"] = {"id": trial_id, "ssid": PORTAL_SSID, "interface_guid": guid}
+    atomic_write_json(_path(), approved)
+    return trial_id
+
+
 def enable(folder: Path, faults: list[str]) -> dict:
     grading = grade(folder)
     if not faults or not set(faults) <= set(grading["qualified_faults"]):
@@ -86,6 +121,10 @@ def enable(folder: Path, faults: list[str]) -> dict:
         "ssid": grading["ssid"], "interface_guid": grading["interface_guid"],
         "enabled_faults": sorted(set(faults)), "evidence": grading["source_directory"],
     }
+    current_policy = current()
+    for key in ("failover", "native_portal_trial"):
+        if key in current_policy:
+            approved[key] = current_policy[key]
     atomic_write_json(_path(), approved)
     return approved
 

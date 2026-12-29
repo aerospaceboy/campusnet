@@ -18,6 +18,42 @@ def record(kind: str, run: str, **fields) -> None:
     log.info("AUDIT %s", json.dumps({"time": time.time(), "kind": kind, "run": run, **fields}, ensure_ascii=False))
 
 
+def observation_gap(previous: float, current: float, interval: float) -> bool:
+    """The prior sample's polling interval determines when the next sample was due."""
+    return current < previous or current - previous > max(30, 2 * interval)
+
+
+def _archived_records(
+    records: list[dict], cutoff: float, end: float, *, kind: str, prefix: str, key: str, timestamp: str,
+) -> list[dict]:
+    """Merge monthly evidence and rotated logs, preserving append order for equal timestamps."""
+    entries = {}
+    for path in sorted(Path(paths.data_dir(), "evidence").glob(f"{prefix}-*.jsonl")):
+        try:
+            if path.stat().st_mtime < cutoff:
+                continue
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        item = json.loads(line)
+                        if cutoff <= item[timestamp] <= end:
+                            entries.setdefault(item[key], item)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            continue
+    legacy = []
+    for item in records:
+        if item.get("kind") != kind or timestamp not in item:
+            continue
+        if item.get(key):
+            entries.setdefault(item[key], item)
+        else:
+            # Older failover checks have no unique ID and were only written to guard.log.
+            legacy.append(item)
+    return sorted([*entries.values(), *legacy], key=lambda item: item[timestamp])
+
+
 def report(hours: float, *, sample_mode: str | None = None) -> dict:
     end = time.time()
     cutoff = end - hours * 3600
@@ -41,7 +77,8 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
         item for item in records if item["kind"] == "sample"
         and (sample_mode is None or item["mode"] == sample_mode)
     ]
-    attempts = [item for item in records if item["kind"] == "attempt"]
+    skipped = {item["id"] for item in records if item["kind"] == "attempt_skipped"}
+    attempts = [item for item in records if item["kind"] == "attempt" and item["id"] not in skipped]
     completed = {item["id"]: item for item in records if item["kind"] == "result"}
     total_by_fault = collections.Counter(item["fault"] for item in attempts)
     success_by_fault = collections.Counter(
@@ -61,7 +98,8 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
             resumes.popleft()
         if (
             resumed or previous is None or previous["run"] != sample["run"] or previous.get("paused") or sample.get("paused")
-            or sample["time"] - previous["time"] > max(60, 2 * sample.get("interval_s", 10))
+            or observation_gap(previous["time"], sample["time"], previous.get("interval_s", 10))
+            or sample.get("segment_start") != previous.get("segment_start")
         ):
             segment = sample["time"]
         longest = max(longest, sample["time"] - segment)
@@ -80,7 +118,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
         "max_sample_gap_s": round(max_gap, 2),
         "wake_events": sum(item["kind"] == "resume" for item in records),
         "observed_native_authentications": [x for x in records if x["kind"] == "native_authentication"],
-        "incidents": [x for x in records if x["kind"] in {"incident", "natural_recovery", "escalation"}],
+        "incidents": [x for x in records if x["kind"] in {"incident", "natural_recovery", "external_network_recovery", "escalation"}],
         "automatic_attempts": len(attempts),
         "attempts_from_healthy_status": sum(item["fault"] == "ok" for item in attempts),
         "results": {
@@ -91,6 +129,13 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
             for fault, total in total_by_fault.items()
         },
         "completed_attempts": list(completed.values()),
+        "wlan_scans": _archived_records(records, cutoff, end, kind="wlan_scan", prefix="wlan-scans",
+                                        key="scan_id", timestamp="started_ts"),
+        "failover_prechecks": [item for item in records if item["kind"] == "failover_precheck"],
+        "failover_checks": _archived_records(records, cutoff, end, kind="failover_check", prefix="failover-checks",
+                                             key="check_id", timestamp="time"),
+        "native_portal_trials": [item for item in records if item["kind"].startswith("native_portal_trial_")],
+        "native_portal_recoveries": [item for item in records if item["kind"].startswith("native_portal_recovery_")],
     }
 
 

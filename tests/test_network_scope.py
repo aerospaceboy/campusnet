@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 from campusnet import config, diagnose, guard, ipcfg, probe, remedy, util, wlan
 
 SSID = "WHUT-1X"
-GUID = "{92404A4F-FAD3-4CD9-9A88-E83452D16080}"
+GUID = "{00000000-0000-4000-8000-000000000001}"
 WIFI = "Campus Wi-Fi"
 SOURCE = "192.0.2.10"
 GATEWAY = "192.0.2.1"
@@ -55,10 +55,50 @@ class ConnectivityTests(unittest.TestCase):
         self.assertTrue(result.healthy)
         self.assertFalse(result.gateway_ok)
 
+    def test_one_dns_test_domain_cannot_force_a_switch_on_verified_https(self):
+        sample = diagnose.Diagnosis(status=diagnose.NetStatus.DNS_FAIL, interface_guid=GUID, ssid=SSID,
+                                    ipv4=SOURCE, dns_ok=False, internet_ok=True, evidence={"if_index": 17})
+        with (patch.object(wlan, "query", return_value=self.link),
+              patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+              patch.object(probe, "verify_https", return_value=True),
+              patch.object(probe, "dns_query", return_value=["192.0.2.88"]) as dns):
+            diagnose.crosscheck_failure(sample, config.DEFAULTS)
+        dns.assert_called_once_with(DNS, "example.com", interface_index=17, source_ip=SOURCE)
+        self.assertTrue(sample.healthy)
+        self.assertTrue(sample.evidence["https_ok"])
+
+    def test_public_https_alone_cannot_conceal_a_real_dns_outage(self):
+        sample = diagnose.Diagnosis(status=diagnose.NetStatus.DNS_FAIL, interface_guid=GUID, ssid=SSID,
+                                    ipv4=SOURCE, dns_ok=False, internet_ok=True, evidence={"if_index": 17})
+        with (patch.object(wlan, "query", return_value=self.link),
+              patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+              patch.object(probe, "verify_https", return_value=True),
+              patch.object(probe, "dns_query", return_value=[])):
+            diagnose.crosscheck_failure(sample, config.DEFAULTS)
+        self.assertEqual(sample.status, diagnose.NetStatus.DNS_FAIL)
+        self.assertFalse(sample.healthy)
+
+    def test_crosscheck_discards_ip_changes_instead_of_rebinding_the_sample(self):
+        sample = diagnose.Diagnosis(status=diagnose.NetStatus.LINK_FAIL, interface_guid=GUID, ssid=SSID,
+                                    ipv4="192.0.2.89", dns_ok=True, evidence={"if_index": 17})
+        with (patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+              patch.object(probe, "verify_https") as verify):
+            diagnose.crosscheck_failure(sample, config.DEFAULTS)
+        verify.assert_not_called()
+        self.assertEqual(sample.status, diagnose.NetStatus.UNKNOWN)
+
     def test_no_ip_does_not_imply_authentication_failure(self):
         self.adapter.ipv4.clear()
         with patch.object(wlan, "query", return_value=self.link), patch.object(ipcfg, "wlan_adapter", return_value=self.adapter):
             self.assertEqual(diagnose.diagnose(config.DEFAULTS).status, diagnose.NetStatus.NO_IP)
+
+    def test_dual_network_disconnect_is_not_hidden_by_a_stale_visibility_cache(self):
+        cfg = {**config.DEFAULTS, "interface_guid": GUID, "fallback_ssid": "Second"}
+        link = wlan.WlanState(available=True, connected=False, interface_guid=GUID)
+        with (patch.object(wlan, "query", return_value=link), patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+              patch.object(wlan, "is_ssid_visible", return_value=None) as cached):
+            self.assertEqual(diagnose.diagnose(cfg).status, diagnose.NetStatus.WIFI_DISCONNECTED)
+        cached.assert_not_called()
 
     def test_off_target_connection_is_skipped_without_network_probes(self):
         self.link.ssid = "Other"
@@ -89,6 +129,19 @@ class ConnectivityTests(unittest.TestCase):
         self.assertEqual(result.status, diagnose.NetStatus.UNKNOWN)
         self.assertIsNone(result.internet_ok)
         self.assertIsNone(result.dns_ok)
+
+    def test_other_association_probe_verifies_bound_ip_and_discards_roaming(self):
+        self.link.ssid = "Auto-WiFi"
+        sample = diagnose.Diagnosis(ssid=self.link.ssid, interface_guid=GUID, evidence={"if_index": 17})
+        manual = wlan.WlanState(available=True, connected=True, ssid="Manual", interface_guid=GUID)
+        with (
+            patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+            patch.object(wlan, "query", side_effect=[self.link, self.link, self.link, manual]),
+            patch.object(probe, "verify_https", return_value=False) as https,
+        ):
+            self.assertFalse(diagnose.associated_https(sample))
+            https.assert_called_once_with(17, SOURCE)
+            self.assertIsNone(diagnose.associated_https(sample))
 
     def test_wlan_tcp_and_dns_choose_interface_before_sending(self):
         with patch.object(probe.socket, "socket") as factory:
@@ -122,6 +175,27 @@ class ConnectivityTests(unittest.TestCase):
         sock.setsockopt.assert_called_once_with(socket.IPPROTO_IP, 31, b"\x00\x00\x00\x11")
         sock.bind.assert_called_once_with((SOURCE, 0))
         sock.connect.assert_called_once_with(("198.51.100.10", 80))
+
+    def test_portal_redirect_does_not_require_server_to_close_connection(self):
+        with patch.object(probe.socket, "socket") as factory:
+            sock = factory.return_value.__enter__.return_value
+            sock.recv.side_effect = [b"HTTP/1.1 302 Found\r\nLocation: /portal\r\n\r\n", socket.timeout()]
+            result = probe.http_probe("198.51.100.10", "example.com", interface_index=17, source_ip=SOURCE)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.location, "/portal")
+
+    def test_unusable_ipv4_on_other_wifi_is_valid_only_for_a_stable_association(self):
+        self.link.ssid = "Auto-WiFi"
+        self.adapter.ipv4 = []
+        sample = diagnose.Diagnosis(ssid=self.link.ssid, interface_guid=GUID, evidence={"if_index": 17})
+        with (patch.object(ipcfg, "wlan_adapter", return_value=self.adapter),
+              patch.object(wlan, "query", return_value=self.link), patch.object(probe, "verify_https") as https):
+            self.assertIsNone(diagnose.associated_https(sample))
+            self.assertTrue(sample.evidence.get("no_ipv4"))
+            self.link.ssid = "Manual"
+            self.assertIsNone(diagnose.associated_https(sample))
+            self.assertFalse(sample.evidence.get("no_ipv4"))
+        https.assert_not_called()
 
 
 class InterfaceTests(unittest.TestCase):
@@ -183,6 +257,7 @@ class RepairTests(unittest.TestCase):
         stack.enter_context(patch.object(wlan, "query", return_value=self.wlan))
         stack.enter_context(patch.object(ipcfg, "wlan_adapter", return_value=self.adapter))
         self.visible = stack.enter_context(patch.object(wlan, "is_ssid_visible", return_value=True))
+        self.scan_visible = stack.enter_context(patch.object(wlan, "scan_ssid_visible", return_value=True))
         self.command = stack.enter_context(patch.object(remedy, "run_hidden"))
         stack.enter_context(patch.object(remedy.time, "sleep"))
 
@@ -207,6 +282,82 @@ class RepairTests(unittest.TestCase):
         self.wlan.ssid = "Other"
         self.assertFalse(remedy.reconnect(SSID, interface_guid=GUID, allow_switch=False).ok)
         self.command.assert_not_called()
+
+    def test_failover_switch_only_uses_native_connect_on_the_selected_interface(self):
+        self.wlan.ssid = "Backup"
+        with patch.object(remedy, "_wait_connected", return_value=True):
+            self.assertTrue(remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",)).ok)
+        self.command.assert_called_once_with(
+            ["netsh", "wlan", "connect", "name=" + SSID, "ssid=" + SSID, "interface=" + WIFI], timeout=15, check=True,
+        )
+
+    def test_failover_rechecks_current_network_and_permission_before_connect(self):
+        self.assertTrue(remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",)).ok)
+        self.wlan.ssid = "Other"
+        self.assertFalse(remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",)).ok)
+        self.wlan.ssid = "Backup"
+        self.assertFalse(remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",),
+                                          permit_switch=lambda: False).ok)
+        self.command.assert_not_called()
+
+    def test_switch_aborts_if_the_auto_join_recovers_during_scan(self):
+        self.wlan.ssid = "Auto-WiFi"
+        self.visible.return_value = False
+        with patch.object(wlan, "scan_ssid_visible", return_value=True):
+            result = remedy.reconnect(SSID, interface_guid=GUID, switch_from=(self.wlan.ssid,),
+                                      confirm_source=lambda: False)
+        self.assertEqual(result.reason, "source_changed")
+        self.command.assert_not_called()
+
+    def test_failover_refreshes_visibility_and_keeps_current_connection_when_missing(self):
+        self.wlan.ssid = "Backup"
+        self.visible.return_value = False
+        with patch.object(wlan, "scan_ssid_visible", return_value=False) as scan:
+            result = remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "not_visible")
+        scan.assert_called_once_with(SSID, GUID, WIFI)
+        self.command.assert_not_called()
+
+    def test_failover_can_connect_when_fresh_scan_finds_backup(self):
+        self.wlan.ssid = "Backup"
+        self.visible.return_value = False
+        with patch.object(wlan, "scan_ssid_visible", return_value=True), patch.object(remedy, "_wait_connected", return_value=True):
+            self.assertTrue(remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",)).ok)
+        self.command.assert_called_once_with(
+            ["netsh", "wlan", "connect", "name=" + SSID, "ssid=" + SSID, "interface=" + WIFI], timeout=15, check=True,
+        )
+
+    def test_discovery_never_uses_a_failed_scan_or_results_from_another_adapter(self):
+        self.wlan.connected = False
+        self.wlan.ssid = ""
+        for scan in (wlan.ScanResult(GUID, "timeout", {SSID: None}),
+                     wlan.ScanResult("other-guid", "complete", {SSID: wlan.ScannedNetwork(True, True)}),
+                     wlan.ScanResult(GUID, "complete", {SSID: wlan.ScannedNetwork(True, False)})):
+            result = remedy.reconnect(SSID, interface_guid=GUID, switch_from=("Backup",), scan=scan)
+            self.assertFalse(result.ok)
+        self.visible.assert_not_called()
+        self.scan_visible.assert_not_called()
+        self.command.assert_not_called()
+
+    def test_portal_reassociation_reuses_only_current_saved_profile_and_interface(self):
+        offline = wlan.WlanState(available=True, connected=False, interface_guid=GUID)
+        with patch.object(wlan, "query", side_effect=[self.wlan, self.wlan, offline, self.wlan]):
+            self.assertTrue(remedy.reconnect(SSID, interface_guid=GUID, switch_from=(SSID,),
+                                             permit_switch=lambda: True, reassociate=True).ok)
+        self.visible.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.command.call_args_list], [
+            ["netsh", "wlan", "disconnect", "interface=" + WIFI],
+            ["netsh", "wlan", "connect", "name=" + SSID, "ssid=" + SSID, "interface=" + WIFI],
+        ])
+
+    def test_new_manual_network_between_disconnect_and_connect_is_preserved(self):
+        other = wlan.WlanState(available=True, connected=True, ssid="Manual", interface_guid=GUID)
+        with patch.object(wlan, "query", side_effect=[self.wlan, self.wlan, other]):
+            result = remedy.reconnect(SSID, interface_guid=GUID, switch_from=(SSID,),
+                                      permit_switch=lambda: True, reassociate=True)
+        self.assertFalse(result.ok)
+        self.command.assert_called_once_with(["netsh", "wlan", "disconnect", "interface=" + WIFI], timeout=10, check=True)
 
     def test_formal_reconnect_leaves_newly_associated_interface_alone(self):
         self.assertFalse(remedy.reconnect(SSID, interface_guid=GUID, only_disconnected=True).ok)

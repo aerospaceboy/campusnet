@@ -1,0 +1,1008 @@
+import unittest
+from itertools import product
+from unittest.mock import patch
+
+from campusnet import config, guard, remedy, wlan
+from campusnet.diagnose import Diagnosis, NetStatus
+
+
+PRIMARY = "WHUT-WLAN"
+BACKUP = "WHUT-1X"
+GUID = "{00000000-0000-4000-8000-000000000001}"
+
+
+class FailoverTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {**config.DEFAULTS, "ssid": PRIMARY, "fallback_ssid": BACKUP, "interface_guid": GUID,
+                    "_enforce_live_policy": True}
+        self.current = PRIMARY
+        self.status = {PRIMARY: NetStatus.NO_IP, BACKUP: NetStatus.OK}
+        self.rejected = set()
+        self.switches = []
+        self.repairs = []
+        self.visible = {PRIMARY, BACKUP}
+        self.scan_mock = patch.object(guard.wlan, "scan_networks", side_effect=self.scan)
+        self.scans = self.scan_mock.start()
+        self.addCleanup(self.scan_mock.stop)
+        for mock in (
+            patch.object(guard.state, "save"), patch.object(guard.metrics, "current", return_value={}),
+            patch.object(guard.journal, "record"), patch.object(guard.journal, "archive"),
+            patch.object(guard.journal, "incident_file"), patch.object(guard.events, "query", return_value=[]),
+            patch.object(guard.events, "recent_auth_failure", return_value=None),
+            patch.object(guard.policy, "permits", side_effect=lambda _, __, fault: fault in ("no_ip", "wifi_disconnected")),
+            patch.object(guard.policy, "permits_failover", return_value=True),
+            patch.object(guard.policy, "portal_trial_id", return_value=""),
+            patch.object(guard.policy, "current", return_value={}),
+            patch.object(guard.wlan, "query", side_effect=self.link),
+            patch.object(guard.wlan, "open_profile_with_stable_mac", return_value=True),
+            patch.object(guard.diagnose, "diagnose", side_effect=self.sample),
+            patch.object(guard.diagnose, "diagnose_https", side_effect=self.https),
+            patch.object(guard.remedy, "reconnect", side_effect=self.connect),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def link(self, target, guid):
+        return wlan.WlanState(available=True, connected=bool(self.current), ssid=self.current, interface_guid=guid)
+
+    def scan(self, guid, ssids, **kwargs):
+        self.assertEqual(guid, GUID)
+        self.assertEqual(ssids, (PRIMARY, BACKUP))
+        networks = {name: wlan.ScannedNetwork(name in self.visible, name in self.visible) for name in ssids}
+        return wlan.ScanResult(guid, "complete", networks, scan_id=f"test-{self.scans.call_count}")
+
+    def sample(self, cfg):
+        target = cfg["ssid"]
+        status = self.status[target] if self.current == target else NetStatus.WRONG_SSID
+        if not self.current:
+            status = NetStatus.WIFI_DISCONNECTED
+        return Diagnosis(status=status, ssid=self.current, interface_guid=GUID, interface_name="WLAN",
+                         evidence={"auth_credentials_rejected": target in self.rejected})
+
+    def https(self, sample, target):
+        if target == self.current and sample.healthy:
+            sample.evidence["https_ok"] = True
+            return True
+        return None
+
+    def connect(self, target, timeout, *, interface_guid, switch_from, permit_switch, confirm_source=None, scan=None):
+        self.assertEqual(interface_guid, GUID)
+        if self.current:
+            self.assertEqual(switch_from, (self.current,))
+        if scan is not None:
+            self.assertTrue(scan.can_connect(target))
+        self.assertTrue(permit_switch())
+        if confirm_source and not confirm_source():
+            return remedy.RemedyResult(False, "reconnect", reason="source_changed")
+        self.switches.append(target)
+        self.current = target
+        return remedy.RemedyResult(True, "reconnect")
+
+    def worker(self, saved=None):
+        with patch.object(guard.state, "load", return_value=saved or {}):
+            worker = guard.Guard(self.cfg)
+        worker._remediate = lambda sample: self.repairs.append((sample.ssid, sample.status))
+        return worker
+
+    def test_recovery_matrix(self):
+        """320 combinations, using a virtual clock and the simulated WLAN above."""
+        pair = (PRIMARY, BACKUP)
+        variants = product(
+            (*pair, "", "external"), ((), (PRIMARY,), (BACKUP,), pair),
+            (NetStatus.PORTAL, NetStatus.NO_IP, NetStatus.LINK_FAIL, NetStatus.UPSTREAM_DOWN, NetStatus.DNS_FAIL),
+            pair, (False, True),
+        )
+        with (patch.object(guard.time, "time") as clock,
+              patch.object(guard.events, "offline_auto_join", return_value=114),
+              patch.object(guard.diagnose, "associated_https", return_value=False),
+              patch.object(guard, "log")):
+            for initial, visible, fault, restored, restart in variants:
+                with self.subTest(initial=initial, visible=visible, fault=fault, restored=restored, restart=restart):
+                    self.current, self.visible = initial, set(visible)
+                    self.status = dict.fromkeys(pair, fault)
+                    self.switches.clear()
+                    self.repairs.clear()
+                    clock.return_value = 10000
+                    worker = self.worker({"last_ok_ts": 9999})
+                    for tick in range(91):
+                        clock.return_value = 10000 + 10 * tick
+                        if restart and tick in (12, 37):
+                            worker = self.worker(worker._st)
+                        if tick == 40:
+                            self.status[restored] = NetStatus.OK
+                            self.visible = set(pair)
+                        worker._cycle_once()
+                        if tick >= 40 and self.current == restored and worker.incident is None:
+                            self.assertTrue(worker._st.get("last_https", {}).get("verified"))
+                            count = len(self.switches)
+                            clock.return_value += 600
+                            worker._cycle_once()
+                            self.assertEqual(len(self.switches), count)
+                            self.assertEqual(self.current, restored)
+                            break
+                    else:
+                        self.fail("Failed to recover on the only network with Internet access")
+
+    def test_verified_backup_stays_active_across_worker_restart(self):
+        worker = self.worker()
+        worker._cycle_once()
+        self.assertEqual(self.switches, [])
+        worker._cycle_once()
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertEqual(worker.ssid, BACKUP)
+        self.assertTrue(worker.last_diag.evidence["https_ok"])
+        restarted = self.worker(worker._st)
+        restarted._cycle_once(force=True)
+        self.assertEqual(restarted.ssid, BACKUP)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertEqual(self.repairs, [])
+
+    def test_one_scan_per_round_keeps_searching_until_either_ssid_returns(self):
+        self.status[PRIMARY] = NetStatus.OK
+        for returning in (PRIMARY, BACKUP, "both"):
+            with self.subTest(returning=returning), patch.object(guard.time, "time", return_value=1000) as clock:
+                self.current = ""
+                self.visible.clear()
+                self.switches.clear()
+                self.scans.reset_mock()
+                worker = self.worker()
+                worker._cycle_once()
+                for index in range(12):
+                    clock.return_value += 35
+                    worker._cycle_once()
+                    self.assertEqual(worker.failover["phase"], "await_visibility")
+                    self.assertEqual(self.scans.call_count, index + 1)
+                    self.assertEqual(self.switches, [])
+                    self.assertEqual(self.repairs, [])
+                    self.assertEqual(worker.incident["scan_count"], index + 1)
+                    self.assertFalse(worker.incident.get("failover_checks"))
+                    if index == 5:
+                        worker = self.worker(worker._st)
+                    clock.return_value += 10
+                    worker._cycle_once()
+                    self.assertEqual(self.scans.call_count, index + 1)
+                self.visible = {returning} if returning != "both" else {PRIMARY, BACKUP}
+                clock.return_value += 35
+                worker._cycle_once()
+                self.assertEqual(self.scans.call_count, 13)
+                self.assertEqual(self.switches, [returning if returning != "both" else PRIMARY])
+                self.assertTrue(worker._st["last_https"]["verified"])
+                self.assertIsNone(worker.incident)
+
+    def test_missing_scan_confirmation_never_dispatches_or_consumes_retries(self):
+        self.current = ""
+        worker = self.worker()
+        with patch.object(guard.time, "time", return_value=1000) as clock:
+            for status in ("timeout", "scan_failed", "list_error", "register_error"):
+                self.scans.side_effect = None
+                self.scans.return_value = wlan.ScanResult(GUID, status, {PRIMARY: None, BACKUP: None})
+                worker._cycle_once(force=True)
+                self.assertEqual(worker.failover["phase"], "await_visibility")
+                self.assertEqual(worker._st["last_scan"]["status"], status)
+                clock.return_value += 10
+                worker._cycle_once(force=True)
+                self.assertEqual(worker.fault_attempts, {})
+                self.assertEqual(self.switches, [])
+                self.assertEqual(self.repairs, [])
+                clock.return_value += 30
+
+    def test_healthy_manual_and_observe_paths_do_not_start_scans(self):
+        self.status[PRIMARY] = NetStatus.OK
+        worker = self.worker()
+        worker._cycle_once(force=True)
+        self.current = "manual"
+        with patch.object(guard.events, "offline_auto_join", return_value=None):
+            worker._cycle_once(force=True)
+        self.current = ""
+        with patch.object(guard.policy, "permits_failover", return_value=False), patch.object(guard.policy, "permits", return_value=False):
+            worker._cycle_once(force=True)
+        self.scans.assert_not_called()
+        self.assertEqual(self.switches, [])
+
+    def test_windows_connects_during_scan_so_guard_leaves_the_new_link_alone(self):
+        self.current = ""
+        worker = self.worker()
+
+        def windows_connected(*args, **kwargs):
+            self.current = PRIMARY
+            self.status[PRIMARY] = NetStatus.OK
+            return self.scan(*args, **kwargs)
+
+        self.scans.side_effect = windows_connected
+        worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [])
+        self.assertNotIn("last_verified_failover", worker._st)
+        worker._cycle_once()
+        self.assertTrue(worker.last_diag.healthy)
+        self.assertEqual(self.repairs, [])
+
+    def test_disconnected_scan_does_not_authorize_replacing_a_new_association(self):
+        self.current = ""
+        self.visible = {BACKUP}
+        worker = self.worker()
+
+        def windows_rejoined(target, *, switch_from, **kwargs):
+            self.current = PRIMARY
+            self.status[PRIMARY] = NetStatus.OK
+            self.assertNotIn(PRIMARY, switch_from)
+            return remedy.RemedyResult(False, "reconnect", reason="other_network")
+
+        with patch.object(guard.remedy, "reconnect", side_effect=windows_rejoined):
+            worker._cycle_once(force=True)
+        worker._cycle_once()
+        self.assertEqual(self.current, PRIMARY)
+        self.assertTrue(worker.last_diag.healthy)
+        self.assertNotIn("last_verified_failover", worker._st)
+
+    def test_connection_recovers_or_policy_is_revoked_during_scan(self):
+        for changed in ("recovered", "revoked", "paused"):
+            self.current = PRIMARY
+            self.status[PRIMARY] = NetStatus.NO_IP
+            worker = self.worker()
+
+            def scan_then_change(*args, **kwargs):
+                if changed == "recovered":
+                    self.status[PRIMARY] = NetStatus.OK
+                elif changed == "revoked":
+                    allowed.return_value = False
+                else:
+                    worker.set_paused(True)
+                return self.scan(*args, **kwargs)
+
+            with self.subTest(change=changed), patch.object(guard.policy, "permits_failover", return_value=True) as allowed:
+                self.scans.side_effect = scan_then_change
+                worker._cycle_once(force=True)
+                self.assertEqual(self.switches, [])
+                self.assertEqual(self.repairs, [])
+
+    def test_failed_joins_are_bounded_while_scanning_continues_for_other_target(self):
+        self.current = ""
+        self.visible = {BACKUP}
+        self.status[PRIMARY] = NetStatus.OK
+        failed = []
+
+        def connect(target, **kwargs):
+            if target == BACKUP:
+                failed.append(target)
+                return remedy.RemedyResult(False, "reconnect")
+            return self.connect(target, **kwargs)
+
+        with (patch.object(guard.remedy, "reconnect", side_effect=connect),
+              patch.object(guard.time, "time", return_value=1000) as clock):
+            worker = self.worker()
+            for _ in range(7):
+                worker._cycle_once(force=True)
+                clock.return_value += 35
+            self.assertEqual(len(failed), worker.max_attempts)
+            self.assertEqual(self.scans.call_count, 7)
+            self.visible.add(PRIMARY)
+            self.worker(worker._st)._cycle_once(force=True)
+        self.assertEqual(self.switches, [PRIMARY])
+        self.assertEqual(self.repairs, [])
+
+    def test_only_visible_network_can_recover_after_its_join_budget_was_exhausted(self):
+        self.current = ""
+        self.visible = {BACKUP}
+        self.status[BACKUP] = NetStatus.OK
+        calls = []
+
+        def connect(target, **kwargs):
+            calls.append(target)
+            if len(calls) <= 3:
+                return remedy.RemedyResult(False, "reconnect")
+            return self.connect(target, **kwargs)
+
+        with (patch.object(guard.remedy, "reconnect", side_effect=connect),
+              patch.object(guard.time, "time", return_value=1000) as now):
+            worker = self.worker()
+            for _ in range(3):
+                worker._cycle_once(force=True)
+                now.return_value += 35
+            restarted = self.worker(worker._st)
+            for _ in range(10):
+                restarted._cycle_once(force=True)
+                now.return_value += 35
+            self.assertEqual(calls, [BACKUP] * 3)
+            now.return_value += restarted.cooldown
+            restarted._cycle_once(force=True)
+        self.assertEqual(calls, [BACKUP] * 4)
+        self.assertTrue(restarted._st["last_https"]["verified"])
+        self.assertIsNone(restarted.incident)
+
+    def test_fault_class_change_does_not_block_a_confirmed_outage(self):
+        self.status[BACKUP] = NetStatus.OK
+        reports = iter([NetStatus.LINK_FAIL, NetStatus.UPSTREAM_DOWN, NetStatus.DNS_FAIL])
+
+        def sample(cfg):
+            if self.current == PRIMARY and cfg["ssid"] == PRIMARY:
+                return Diagnosis(status=next(reports), ssid=PRIMARY, interface_guid=GUID,
+                                 interface_name="WLAN", ipv4="192.0.2.10", evidence={"if_index": 17})
+            return self.sample(cfg)
+
+        with (patch.object(guard.diagnose, "diagnose", side_effect=sample),
+              patch.object(guard.diagnose, "associated_https", return_value=False)):
+            worker = self.worker()
+            worker._cycle_once()
+            worker._cycle_once()
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_recovered_https_prevents_switch_when_tcp_probes_are_still_failing(self):
+        def sample(cfg):
+            if self.current == PRIMARY:
+                return Diagnosis(status=NetStatus.UPSTREAM_DOWN, ssid=PRIMARY, interface_guid=GUID,
+                                 interface_name="WLAN", ipv4="192.0.2.10", dns_ok=True,
+                                 internet_ok=False, evidence={"if_index": 17})
+            return self.sample(cfg)
+
+        with (patch.object(guard.diagnose, "diagnose", side_effect=sample),
+              patch.object(guard.diagnose, "associated_https", return_value=True)):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [])
+        self.assertFalse(worker.incident)
+
+    def test_newly_joined_network_gets_a_second_check_if_its_ip_is_changing(self):
+        sampled = []
+
+        def sample(cfg):
+            if self.current == BACKUP:
+                sampled.append(cfg["ssid"])
+                if len(sampled) == 1:
+                    return Diagnosis(status=NetStatus.UNKNOWN, ssid=BACKUP, interface_guid=GUID)
+            return self.sample(cfg)
+
+        worker = self.worker()
+        with (patch.object(worker._stop, "wait", return_value=False),
+              patch.object(guard.diagnose, "diagnose", side_effect=sample)):
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertEqual(sampled, [BACKUP, BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_incident_file_write_failure_does_not_cancel_the_recovery(self):
+        with patch.object(guard.journal, "incident_file", side_effect=OSError("file busy")):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertIsNone(worker.incident)
+        self.assertEqual(len(worker._st["pending_reports"]), 1)
+        with patch.object(guard.journal, "incident_file") as write:
+            self.worker(worker._st)._cycle_once()
+        write.assert_called_once()
+        self.assertTrue(write.call_args.args[0]["latest"]["public_https"])
+        self.assertNotIn("pending_reports", worker._st)
+
+    def test_confirmed_disappearance_and_return_permit_one_early_join(self):
+        self.current = ""
+        self.visible = {BACKUP}
+        worker = self.worker()
+        with (patch.object(guard.time, "time", return_value=1000) as clock,
+              patch.object(guard.remedy, "reconnect", return_value=remedy.RemedyResult(False, "reconnect")) as blocked):
+            for _ in range(3):
+                worker._cycle_once(force=True)
+                clock.return_value += 35
+            self.assertEqual(blocked.call_count, 3)
+            self.visible.clear()
+            for _ in range(2):
+                worker._cycle_once(force=True)
+                clock.return_value += 35
+            self.visible.add(BACKUP)
+            worker = self.worker(worker._st)
+            worker._cycle_once(force=True)
+            self.assertEqual(blocked.call_count, 4)
+            clock.return_value += 35
+            worker._cycle_once(force=True)
+            self.assertEqual(blocked.call_count, 4)
+
+    def test_recovery_at_the_precheck_closes_incident_without_waiting_for_next_sample(self):
+        worker = self.worker()
+        self.status[PRIMARY] = NetStatus.UPSTREAM_DOWN
+
+        def restore_during_scan(*args, **kwargs):
+            self.status[PRIMARY] = NetStatus.OK
+            return self.scan(*args, **kwargs)
+
+        self.scans.side_effect = restore_during_scan
+        worker._cycle_once(force=True)
+        self.assertIsNone(worker.incident)
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertFalse(worker._st.get("last_verified_failover"))
+        self.assertEqual(self.switches, [])
+
+    def test_failed_portal_reservation_never_sends_a_reassociation(self):
+        self.status[PRIMARY] = NetStatus.PORTAL
+        self.status[BACKUP] = NetStatus.UPSTREAM_DOWN
+        with (patch.object(guard.state, "save", return_value=False),
+              patch.object(guard.policy, "portal_trial_id", return_value="test-trial")):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY])
+        self.assertNotIn("native_portal_trial", worker._st)
+        self.assertFalse(worker.failover.get("portal_attempted"))
+
+    def test_healthy_link_detects_https_only_failure_within_the_shorter_interval(self):
+        self.status[PRIMARY] = NetStatus.OK
+        worker = self.worker()
+        def check(sample, target):
+            if clock.return_value >= 1030:
+                sample.status = NetStatus.UPSTREAM_DOWN
+                sample.evidence["https_ok"] = False
+                return False
+            return self.https(sample, target)
+
+        with (patch.object(guard.time, "time", return_value=1000) as clock,
+              patch.object(guard.diagnose, "diagnose_https", side_effect=check) as verify):
+            worker._cycle_once()
+            clock.return_value += 10
+            worker._cycle_once()
+            self.assertEqual(verify.call_count, 1)
+            clock.return_value += 20
+            worker._cycle_once()
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(worker.incident["fault"], "upstream_down")
+        self.scans.assert_not_called()
+        self.assertEqual(self.switches, [])
+
+    def test_unwritable_resources_and_event_archive_do_not_block_switching(self):
+        auth = guard.events.WlanEvent(12012, guard.time.time(), 999)
+        with (
+            patch.object(guard.events, "query", return_value=[auth]),
+            patch.object(guard.journal, "archive", side_effect=PermissionError("busy")),
+        ):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_auto_join_without_ipv4_rechecks_identity_before_leaving(self):
+        self.current = "Windows-auto"
+
+        def no_address(sample):
+            sample.evidence["no_ipv4"] = True
+            return None
+
+        with (patch.object(guard.events, "offline_auto_join", return_value=114),
+              patch.object(guard.diagnose, "associated_https", side_effect=no_address)):
+            worker = self.worker({"last_ok_ts": 990.0})
+            worker._cycle_once()
+            worker._cycle_once()
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_single_network_budget_survives_worker_exit_during_join(self):
+        self.current = ""
+        self.visible = {BACKUP}
+        with patch.object(guard.time, "time", return_value=1000) as now:
+            worker = self.worker()
+            worker.failover["connection_attempts"] = {BACKUP: worker.max_attempts - 1}
+            worker.retry_guid = GUID
+            with patch.object(guard.remedy, "reconnect", side_effect=RuntimeError("interrupted")):
+                with self.assertRaises(RuntimeError):
+                    worker._cycle_once(force=True)
+            restarted = self.worker(worker._st)
+            now.return_value += 45
+            restarted._cycle_once(force=True)
+            self.assertEqual(self.switches, [])
+            now.return_value += restarted.cooldown
+            restarted._cycle_once(force=True)
+            self.assertEqual(self.switches, [BACKUP])
+
+    def test_exception_on_return_leg_cannot_end_future_checks(self):
+        self.status = {PRIMARY: NetStatus.LINK_FAIL, BACKUP: NetStatus.LINK_FAIL}
+        worker = self.worker()
+
+        def sudden_error(target, **kwargs):
+            if target == PRIMARY:
+                raise OSError("interface resetting")
+            return self.connect(target, **kwargs)
+
+        with patch.object(guard.time, "time", return_value=1000) as now:
+            with patch.object(guard.remedy, "reconnect", side_effect=sudden_error), self.assertRaises(OSError):
+                worker._cycle_once(force=True)
+            self.status[PRIMARY] = NetStatus.OK
+            now.return_value += 125
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY])
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_avoided_portal_action_does_not_spend_the_one_time_trial(self):
+        self.status = {PRIMARY: NetStatus.PORTAL, BACKUP: NetStatus.LINK_FAIL}
+        worker = self.worker()
+
+        def cancelled(target, timeout, *, reassociate=False, **kwargs):
+            if reassociate:
+                return remedy.RemedyResult(False, "reconnect", reason="source_changed")
+            return self.connect(target, timeout, **kwargs)
+
+        with (patch.object(guard.policy, "portal_trial_id", return_value="test-trial"),
+              patch.object(guard.remedy, "reconnect", side_effect=cancelled),
+              patch.object(worker._stop, "wait", return_value=True)):
+            worker._cycle_once(force=True)
+        self.assertNotIn("native_portal_trial", worker._st)
+        self.assertFalse(worker.failover.get("portal_attempted"))
+
+    def test_clock_rollback_cannot_postpone_rotation_for_hours(self):
+        self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
+        with patch.object(guard.time, "time", return_value=10000) as now:
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            self.status[BACKUP] = NetStatus.OK
+            now.return_value -= 3600
+            worker._cycle_once(force=True)
+            now.return_value += 120
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY, BACKUP])
+        self.assertIsNone(worker.incident)
+
+    def test_slow_but_progressing_recovery_keeps_the_watchdog_informed(self):
+        with patch.object(guard.power, "awake_seconds", return_value=100) as awake:
+            worker = self.worker()
+            def slow_scan(*args, **kwargs):
+                awake.return_value += 50
+                return self.scan(*args, **kwargs)
+            def slow_join(*args, **kwargs):
+                awake.return_value += 60
+                return self.connect(*args, **kwargs)
+            self.scans.side_effect = slow_scan
+            self.status[BACKUP] = NetStatus.LINK_FAIL
+            with patch.object(guard.remedy, "reconnect", side_effect=slow_join):
+                awake.return_value += 40
+                worker._cycle_once(force=True)
+            self.assertLess(worker.heartbeat_age(), 90)
+
+    def test_backup_with_ip_requires_https_and_return_is_verified(self):
+        worker = self.worker()
+
+        def verify(sample, target):
+            if target == BACKUP:
+                sample.evidence["https_ok"] = False
+                sample.status = NetStatus.UPSTREAM_DOWN
+                self.status[PRIMARY] = NetStatus.OK
+                return False
+            return self.https(sample, target)
+
+        with patch.object(guard.diagnose, "diagnose_https", side_effect=verify):
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY])
+        self.assertTrue(worker.last_diag.healthy)
+        self.assertEqual(self.repairs, [])
+
+    def test_both_fail_then_repair_and_dont_loop_between_networks(self):
+        self.status[BACKUP] = NetStatus.NO_IP
+        worker = self.worker()
+        worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY])
+        self.assertEqual(self.repairs, [(PRIMARY, NetStatus.NO_IP)])
+        self.worker(worker._st)._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY])
+
+    def test_both_visible_keep_alternating_after_limit_then_stay_on_verified_network(self):
+        for initial, other in ((PRIMARY, BACKUP), (BACKUP, PRIMARY)):
+            with self.subTest(initial=initial), patch.object(guard.time, "time", return_value=1000) as clock:
+                self.current = initial
+                self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
+                self.switches.clear()
+                worker = self.worker()
+                worker._cycle_once(force=True)
+                expected = [other, initial]
+                self.assertEqual(self.switches, expected)
+                for index, delay in enumerate((10, 20, 40, 80, 120, 120, 120, 120, 120)):
+                    if index == 4:
+                        worker = self.worker(worker._st)
+                    clock.return_value += delay - 1
+                    worker._cycle_once(force=True)
+                    self.assertEqual(self.switches, expected)
+                    clock.return_value += 1
+                    if index == 8:
+                        self.status[other] = NetStatus.OK
+                    worker._cycle_once(force=True)
+                    expected.append(other if index % 2 == 0 else initial)
+                    self.assertEqual(self.switches, expected)
+                self.assertIsNone(worker.incident)
+                self.assertEqual(worker.ssid, other)
+                self.assertEqual(worker._st["last_verified_failover"]["ssid"], other)
+                self.assertTrue(worker._st["last_https"]["verified"])
+                clock.return_value += 600
+                worker._cycle_once(force=True)
+                self.assertEqual(self.switches, expected)
+                self.assertEqual(worker.failover, {})
+
+    def test_current_network_recovers_between_turns(self):
+        self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
+        with patch.object(guard.time, "time", return_value=1000) as clock:
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            clock.return_value += 10
+            worker._cycle_once(force=True)
+            self.assertEqual(self.current, BACKUP)
+            self.status[BACKUP] = NetStatus.OK
+            clock.return_value += 5
+            worker._cycle_once()
+            clock.return_value += 300
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP, PRIMARY, BACKUP])
+        self.assertIsNone(worker.incident)
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_recheck_waits_for_valid_scan_and_resumes_when_other_ssid_returns(self):
+        self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
+        with patch.object(guard.time, "time", return_value=1000) as clock:
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            clock.return_value += 10
+            unknown = wlan.ScanResult(GUID, "timeout", {PRIMARY: None, BACKUP: None})
+            with patch.object(guard.wlan, "scan_networks", return_value=unknown):
+                worker._cycle_once()
+            self.visible = {PRIMARY}
+            clock.return_value += 30
+            worker._cycle_once()
+            self.assertEqual(self.switches, [BACKUP, PRIMARY])
+            self.visible.add(BACKUP)
+            self.status[BACKUP] = NetStatus.OK
+            clock.return_value += 30
+            worker._cycle_once()
+        self.assertEqual(self.switches, [BACKUP, PRIMARY, BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_recheck_stops_for_revoked_policy_manual_selection_and_rejected_credentials(self):
+        for reason in ("observe", "pause", "manual", "rejected"):
+            with self.subTest(reason=reason), patch.object(guard.time, "time", return_value=1000) as clock:
+                self.current = PRIMARY
+                self.switches.clear()
+                self.status = {PRIMARY: NetStatus.LINK_FAIL, BACKUP: NetStatus.LINK_FAIL}
+                worker = self.worker()
+                worker._cycle_once(force=True)
+                if reason == "pause":
+                    worker.set_paused(True)
+                if reason == "manual":
+                    self.current = "other"
+                rejected = guard.events.WlanEvent(12013, 1005, 33, error=1326) if reason == "rejected" else None
+                with (patch.object(guard.policy, "permits_failover", return_value=reason != "observe"),
+                      patch.object(guard.events, "offline_auto_join", return_value=None),
+                      patch.object(guard.events, "recent_auth_failure", return_value=rejected)):
+                    for _ in range(6):
+                        clock.return_value += 120
+                        worker._cycle_once(force=True)
+                self.assertEqual(self.switches, [BACKUP, PRIMARY])
+                if reason == "rejected":
+                    self.assertIn(BACKUP, worker.rejected_ssids)
+
+    def test_alternating_does_not_reset_direct_dhcp_limits(self):
+        self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.NO_IP}
+        with (
+            patch.object(guard.time, "time", return_value=1000) as clock,
+            patch.object(guard.state, "load", return_value={}),
+            patch.object(guard.Guard, "_exec", return_value=False) as action,
+        ):
+            worker = guard.Guard(self.cfg)
+            for _ in range(20):
+                worker._cycle_once(force=True)
+                clock.return_value += 120
+            self.assertEqual(action.call_count, worker.max_attempts)
+            self.assertTrue(all(call.args == ("renew_ip", GUID) for call in action.call_args_list))
+            self.assertGreater(self.switches.count(BACKUP), worker.max_attempts)
+            self.assertGreater(self.switches.count(PRIMARY), worker.max_attempts)
+
+    def test_recheck_keeps_incident_bounded_and_archives_every_check(self):
+        self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
+        with patch.object(guard.time, "time", return_value=1000) as clock:
+            worker = self.worker()
+            for _ in range(60):
+                worker._cycle_once(force=True)
+                clock.return_value += 120
+            archived = [call.args[1] for call in guard.journal.archive.call_args_list
+                        if call.args[0] == "failover-checks"]
+        self.assertEqual(worker.incident["failover_check_count"], 61)
+        self.assertEqual(len(archived), 61)
+        self.assertEqual(len({row["check_id"] for row in archived}), 61)
+        self.assertEqual(len(worker.incident["failover_checks"]), guard.RECENT_FAILOVER_CHECKS)
+        self.assertEqual(worker.incident["failover_checks"][0]["check_id"], archived[0]["check_id"])
+        self.assertEqual(worker.incident["failover_checks"][-1]["check_id"], archived[-1]["check_id"])
+
+    def test_old_completed_round_can_resume_without_resetting_repair_limits(self):
+        self.status = {PRIMARY: NetStatus.LINK_FAIL, BACKUP: NetStatus.OK}
+        saved = {
+            "retry": {"ssid": PRIMARY, "guid": GUID, "incident_ts": 500,
+                      "failover_scope": [PRIMARY, BACKUP, GUID],
+                      "failover": {"phase": "done", "from_ssid": PRIMARY,
+                                   "connection_attempts": {PRIMARY: 3, BACKUP: 3}}},
+            "open_incident": {"id": "prior", "started_ts": 500, "ssid": PRIMARY,
+                              "interface_guid": GUID, "actions": []},
+        }
+        with patch.object(guard.time, "time", return_value=1000) as clock:
+            worker = self.worker(saved)
+            worker._cycle_once(force=True)
+            clock.return_value += 120
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertIsNone(worker.incident)
+
+    def test_backup_failure_can_switch_back_to_primary(self):
+        self.current = BACKUP
+        self.status = {PRIMARY: NetStatus.OK, BACKUP: NetStatus.PORTAL}
+        worker = self.worker()
+        worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [PRIMARY])
+        self.assertEqual(worker.ssid, PRIMARY)
+
+    def test_backup_temporarily_not_visible_is_rechecked_after_restart(self):
+        self.status[PRIMARY] = NetStatus.PORTAL
+        visible = False
+        clock = 1000.0
+        tried = []
+
+        def connect(target, timeout, **kwargs):
+            if target == self.current:
+                return remedy.RemedyResult(True, "reconnect")
+            tried.append(target)
+            if not visible and target == BACKUP:
+                result = remedy.RemedyResult(False, "reconnect")
+                result.reason = "not_visible"
+                return result
+            return self.connect(target, timeout, **kwargs)
+
+        with (
+            patch.object(guard.time, "time", side_effect=lambda: clock),
+            patch.object(guard.remedy, "reconnect", side_effect=connect),
+        ):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            self.assertEqual(self.current, PRIMARY)
+            self.assertEqual(tried, [BACKUP])
+            restarted = self.worker(worker._st)
+            visible = True
+            clock += 15
+            restarted._cycle_once(force=True)
+            self.assertEqual(tried, [BACKUP])
+            clock += 20
+            restarted._cycle_once(force=True)
+        self.assertEqual(tried, [BACKUP, BACKUP])
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertEqual(self.repairs, [])
+        self.assertTrue(restarted.last_diag.evidence["https_ok"])
+
+    def test_windows_auto_join_while_scanning_does_not_end_the_outage(self):
+        self.current = ""
+        worker = self.worker({"last_ok_ts": 990.0})
+        clock = 1000.0
+
+        def sample(cfg):
+            if self.current == cfg["ssid"]:
+                return self.sample(cfg)
+            return Diagnosis(status=NetStatus.OFF_TARGET, ssid=self.current, interface_guid=GUID, interface_name="WLAN")
+
+        def connect(target, **kwargs):
+            if not self.current:
+                self.current = "Windows-auto"
+                return remedy.RemedyResult(False, "reconnect", reason="not_visible")
+            return self.connect(target, **kwargs)
+
+        with (
+            patch.object(guard.time, "time", side_effect=lambda: clock),
+            patch.object(guard.diagnose, "diagnose", side_effect=sample),
+            patch.object(guard.remedy, "reconnect", side_effect=connect),
+            patch.object(guard.events, "offline_auto_join", return_value=114),
+            patch.object(guard.diagnose, "associated_https", return_value=False),
+        ):
+            worker._cycle_once()
+            clock += 10
+            worker._cycle_once()
+            self.assertEqual(worker.failover["phase"], "await_visibility")
+            self.assertEqual(self.switches, [])
+            worker = self.worker(worker._st)
+            for _ in range(5):
+                clock += 10
+                worker._cycle_once()
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertEqual(worker._st["last_verified_failover"]["ssid"], BACKUP)
+        self.assertIsNone(worker.incident)
+        self.assertEqual(self.repairs, [])
+
+    def test_auto_join_skips_manual_working_and_changed_associations(self):
+        self.current = "other"
+        for history, checks in (
+            ([None, None], []),                  # Manual or no trustworthy event.
+            ([114, 114], [True, True]),          # Working internet despite an NCSI failure.
+            ([114, 114], [False, None]),         # IP changed during verification.
+            ([114, 114], [False, False, True]),  # Internet restored after the scan.
+            ([114, 115], [False, False]),        # A new connection resets the counter.
+            ([114, 114, None], [False] * 3),     # Manual selection during the scan.
+        ):
+            with (
+                self.subTest(history=history, checks=checks),
+                patch.object(guard.events, "offline_auto_join", side_effect=history),
+                patch.object(guard.diagnose, "associated_https", side_effect=checks),
+            ):
+                worker = self.worker({"last_ok_ts": 990.0})
+                worker._cycle_once(force=True)
+                worker._cycle_once(force=True)
+                self.assertEqual(self.switches, [])
+                self.assertEqual(self.repairs, [])
+
+    def test_offline_auto_join_tries_original_when_backup_is_missing(self):
+        self.current = "other"
+        self.status[PRIMARY] = NetStatus.OK
+        attempted = []
+
+        def connect(target, **kwargs):
+            attempted.append(target)
+            if target == BACKUP:
+                return remedy.RemedyResult(False, "reconnect", reason="not_visible")
+            return self.connect(target, **kwargs)
+
+        with (
+            patch.object(guard.events, "offline_auto_join", return_value=114),
+            patch.object(guard.diagnose, "associated_https", return_value=False),
+            patch.object(guard.remedy, "reconnect", side_effect=connect),
+        ):
+            worker = self.worker({"last_ok_ts": 990.0})
+            worker._cycle_once()
+            worker._cycle_once()
+        self.assertEqual(attempted, [BACKUP, PRIMARY])
+        self.assertEqual(self.switches, [PRIMARY])
+        self.assertTrue(worker._st["last_https"]["verified"])
+        self.assertEqual(self.repairs, [])
+
+    def test_auto_join_never_operates_without_authorized_failover(self):
+        self.current = "other"
+        with (
+            patch.object(guard.policy, "permits_failover", return_value=False),
+            patch.object(guard.events, "offline_auto_join") as check,
+        ):
+            worker = self.worker({"last_ok_ts": 990.0})
+            worker._cycle_once()
+            worker._cycle_once()
+        check.assert_not_called()
+        self.assertEqual(self.switches, [])
+        self.assertEqual(self.repairs, [])
+
+    def test_disconnected_guard_rescans_both_networks_and_waits_when_neither_is_visible(self):
+        self.current = ""
+        self.status[PRIMARY] = NetStatus.OK
+        attempted = []
+        visible = False
+
+        def sample(cfg):
+            if self.current:
+                return self.sample(cfg)
+            return Diagnosis(status=NetStatus.OFF_TARGET, interface_guid=GUID, interface_name="WLAN")
+
+        def connect(target, **kwargs):
+            attempted.append(target)
+            if target == PRIMARY and visible:
+                self.current = target
+                return remedy.RemedyResult(True, "reconnect")
+            return remedy.RemedyResult(False, "reconnect", reason="not_visible")
+
+        with (
+            patch.object(guard.diagnose, "diagnose", side_effect=sample),
+            patch.object(guard.remedy, "reconnect", side_effect=connect),
+            patch.object(guard.time, "time", return_value=1000) as now,
+        ):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            self.assertEqual(worker.failover["phase"], "await_visibility")
+            now.return_value = 1015
+            worker._cycle_once(force=True)
+            self.assertEqual(attempted, [BACKUP, PRIMARY])
+            visible = True
+            now.return_value = 1035
+            worker._cycle_once()
+            self.assertEqual(attempted, [BACKUP, PRIMARY, BACKUP, PRIMARY])
+            self.assertTrue(worker._st["last_https"]["verified"])
+            self.assertEqual(worker.ssid, PRIMARY)
+
+    def test_explicit_credentials_rejection_does_not_retry_original_ssid(self):
+        self.status = {PRIMARY: NetStatus.AUTH_FAILED, BACKUP: NetStatus.NO_IP}
+        self.rejected.add(PRIMARY)
+        worker = self.worker()
+        worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertEqual(self.repairs, [])
+
+    def test_healthy_unmanaged_and_observation_modes_do_not_switch(self):
+        self.status[PRIMARY] = NetStatus.OK
+        self.worker()._cycle_once(force=True)
+        self.current = "Other-WiFi"
+        self.worker()._cycle_once(force=True)
+        self.current = PRIMARY
+        self.status[PRIMARY] = NetStatus.NO_IP
+        with patch.object(guard.policy, "permits_failover", return_value=False):
+            self.worker()._cycle_once(force=True)
+        self.assertEqual(self.switches, [])
+
+    def test_interrupted_alternate_attempt_returns_to_original_once(self):
+        self.current = BACKUP
+        self.status[BACKUP] = NetStatus.NO_IP
+        saved = {"retry": {"ssid": PRIMARY, "guid": GUID, "failover_scope": [PRIMARY, BACKUP, GUID],
+                           "failover": {"from_ssid": PRIMARY, "phase": "alternate"}}}
+        worker = self.worker(saved)
+        worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [PRIMARY])
+        self.assertEqual(self.repairs, [(PRIMARY, NetStatus.NO_IP)])
+
+    def test_portal_trial_after_failed_failover_needs_bound_https(self):
+        self.status = {PRIMARY: NetStatus.PORTAL, BACKUP: NetStatus.NO_IP}
+        rejoined = []
+
+        def connect(target, timeout, *, reassociate=False, **kwargs):
+            if not reassociate:
+                return self.connect(target, timeout, **kwargs)
+            self.assertEqual((target, self.current, kwargs["interface_guid"]), (PRIMARY, PRIMARY, GUID))
+            rejoined.append(target)
+            self.status[target] = NetStatus.OK
+            return remedy.RemedyResult(True, "reconnect")
+
+        with (patch.object(guard.policy, "portal_trial_id", return_value="test-trial"),
+              patch.object(guard.remedy, "reconnect", side_effect=connect)):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            self.assertEqual(self.switches, [BACKUP, PRIMARY])
+            self.assertEqual(rejoined, [PRIMARY])
+            self.assertEqual(worker._st["native_portal_trial"]["status"], "verified")
+            self.assertTrue(worker.last_diag.evidence["https_ok"])
+            worker._cycle_once(force=True)
+            self.assertEqual(rejoined, [PRIMARY])
+            self.status[PRIMARY] = NetStatus.PORTAL
+            restarted = self.worker(worker._st)
+            restarted._cycle_once(force=True)
+        self.assertEqual(rejoined, [PRIMARY, PRIMARY])
+        self.assertTrue(restarted._st["native_portal_trial"]["qualified"])
+        self.assertEqual(restarted._st["native_portal_recovery"]["status"], "verified")
+
+    def test_failed_trial_is_consumed_across_restart(self):
+        self.status = {PRIMARY: NetStatus.PORTAL, BACKUP: NetStatus.NO_IP}
+        rejoined = []
+
+        def connect(target, timeout, *, reassociate=False, **kwargs):
+            if not reassociate:
+                return self.connect(target, timeout, **kwargs)
+            rejoined.append(target)
+            return remedy.RemedyResult(True, "reconnect")
+
+        with (patch.object(guard.policy, "portal_trial_id", return_value="test-trial"),
+              patch.object(guard.remedy, "reconnect", side_effect=connect)):
+            worker = self.worker()
+            with patch.object(worker._stop, "wait", return_value=True):
+                worker._cycle_once(force=True)
+            self.assertEqual(worker._st["native_portal_trial"]["status"], "failed")
+            self.worker(worker._st)._cycle_once(force=True)
+        self.assertEqual(rejoined, [PRIMARY])
+
+    def test_portal_trial_stays_pending_if_backup_passes_https(self):
+        self.status[PRIMARY] = NetStatus.PORTAL
+        with patch.object(guard.policy, "portal_trial_id", return_value="test-trial"):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+        self.assertNotIn("native_portal_trial", worker._st)
+
+    def test_1x_outage_checks_return_before_trying_whut_wlan_native_auth(self):
+        self.current = BACKUP
+        self.status = {PRIMARY: NetStatus.PORTAL, BACKUP: NetStatus.NO_IP}
+
+        def connect(target, timeout, *, reassociate=False, **kwargs):
+            if timeout == 16:
+                self.assertEqual(target, PRIMARY)
+                self.assertTrue(reassociate)
+                self.assertEqual(self.switches, [PRIMARY, BACKUP, PRIMARY])
+                self.status[PRIMARY] = NetStatus.OK
+                return remedy.RemedyResult(True, "reconnect")
+            return self.connect(target, timeout, **kwargs)
+
+        with (patch.object(guard.policy, "portal_trial_id", return_value="test-trial"),
+              patch.object(guard.time, "time", return_value=1000) as clock,
+              patch.object(guard.remedy, "reconnect", side_effect=connect)):
+            worker = self.worker()
+            worker._cycle_once(force=True)
+            self.assertEqual(self.switches, [PRIMARY, BACKUP])
+            self.assertNotIn("native_portal_trial", worker._st)
+            clock.return_value += 10
+            worker._cycle_once(force=True)
+        self.assertEqual(worker.ssid, PRIMARY)
+        self.assertEqual(worker._st["native_portal_trial"]["status"], "verified")

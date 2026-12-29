@@ -24,10 +24,13 @@ SCENARIOS = {
 
 
 def run(args) -> int:
-    if policy.current()["enabled_faults"]:
+    approved = policy.current()
+    if approved["enabled_faults"] or approved.get("failover") or approved.get("native_portal_trial"):
         raise RuntimeError("Switch the installed guard to observe mode before live fault injection")
+    if os.environ.get("CAMPUSNET_TEST_DATA"):
+        raise RuntimeError("Live fault injection is disabled in isolated package checks")
     original = config.load()
-    cfg = {**original, "automatic_recovery": True}
+    cfg = {**original, "automatic_recovery": True, "fallback_ssid": ""}
     ssid = cfg["ssid"]
     link = wlan.query(ssid, cfg.get("interface_guid", ""))
     if not link.connected or link.ssid != ssid or not link.onex_enabled or not link.interface_guid or link.error:
