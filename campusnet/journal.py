@@ -41,6 +41,8 @@ class _GatewayPings:
         self.probes = self.measured = self.failed = 0
         self.latest = None
         self.failures = []
+        self.by_timeout_ms = {}
+        self.unknown_timeout_probes = 0
 
     def add(self, sample: dict) -> None:
         ok = sample.get("gw")
@@ -52,6 +54,22 @@ class _GatewayPings:
             self.measured += 1
         else:
             details = None
+        limit = details.get("timeout_ms") if details else None
+        if type(limit) is int and limit > 0:
+            group = self.by_timeout_ms.setdefault(
+                str(limit), {"probes": 0, "failed": 0, "reported_11010": 0, "early_11010": 0}
+            )
+            group["probes"] += 1
+            if not ok:
+                group["failed"] += 1
+                if 11010 in (details.get("win_error"), details.get("status")):
+                    group["reported_11010"] += 1
+                    elapsed = details["elapsed_ms"]
+                    if type(elapsed) in (int, float) and 0 <= elapsed < limit:
+                        group["early_11010"] += 1
+        else:
+            # Earlier releases omitted the timeout on success. Guessing it would bias comparisons.
+            self.unknown_timeout_probes += 1
         if self.latest is None or sample["time"] > self.latest["time"]:
             self.latest = {"time": sample["time"], "ok": ok, "gateway_ping": details}
         if ok:
@@ -67,6 +85,7 @@ class _GatewayPings:
     def summary(self) -> dict:
         return {
             "probes": self.probes, "measured": self.measured, "failed": self.failed,
+            "by_timeout_ms": self.by_timeout_ms, "unknown_timeout_probes": self.unknown_timeout_probes,
             "latest": self.latest, "recent_failures": [r for _, _, r in sorted(self.failures, reverse=True)],
         }
 
@@ -297,6 +316,7 @@ def report(hours: float, *, sample_mode: str | None = None) -> dict:
         "wlan_scans": _archived_records(records, cutoff, end, kind="wlan_scan", prefix="wlan-scans",
                                         key="scan_id", timestamp="started_ts"),
         "failover_prechecks": [item for item in records if item["kind"] == "failover_precheck"],
+        "link_loss_searches": [item for item in records if item["kind"] == "link_loss_search"],
         "failover_checks": switches,
         "native_portal_trials": [item for item in records if item["kind"].startswith("native_portal_trial_")],
         "native_portal_recoveries": [item for item in records if item["kind"].startswith("native_portal_recovery_")],

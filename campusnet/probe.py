@@ -136,9 +136,12 @@ def tcp_probe(
 
 
 _IP_REQ_TIMED_OUT = 11010
+# Sub-second waits can produce premature IP_REQ_TIMED_OUT on Windows.
+DEFAULT_GATEWAY_TIMEOUT_MS = 1000
 
 
-def ping(ip: str, timeout_ms: int = 900, *, source_ip: str, details: dict | None = None) -> bool:
+def ping(ip: str, timeout_ms: int = DEFAULT_GATEWAY_TIMEOUT_MS, *,
+         source_ip: str, details: dict | None = None) -> bool:
     """Send one source-bound echo. Optional per-call telemetry never includes addresses."""
     started_ts = time.time()
     start = time.perf_counter_ns()
@@ -148,13 +151,14 @@ def ping(ip: str, timeout_ms: int = 900, *, source_ip: str, details: dict | None
         if details is not None:
             elapsed = time.perf_counter_ns() - start
             details.clear()
+            details["timeout_ms"] = timeout_ms
             details["elapsed_ms"] = round(elapsed / 1_000_000, 3)
             if status is not None:
                 details["status"] = status
             if rtt_ms is not None:
                 details["rtt_ms"] = rtt_ms
             if reason != "ok":
-                details.update(reason=reason, started_ts=started_ts, timeout_ms=timeout_ms)
+                details.update(reason=reason, started_ts=started_ts)
                 if win_error:
                     details["win_error"] = win_error
         return reason == "ok"

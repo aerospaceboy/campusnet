@@ -1,15 +1,20 @@
-# CampusNetGuard v1.2.2
+# CampusNetGuard v1.2.3
 
-[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.2) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.1 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.1...v1.2.2)
+[下载 Windows x64 发行包](https://github.com/aerospaceboy/campusnet/releases/tag/v1.2.3) · [安装与双网配置](README.md) · [验收报告](ACCEPTANCE.md) · [与 v1.2.2 比较](https://github.com/aerospaceboy/campusnet/compare/v1.2.2...v1.2.3)
 
-## 网关 Ping 诊断
+## 失联后提前重扫
 
-v1.2.2 兼容 v1.2.1 的配置和已有日志。新安装仍采用观察模式，升级不会自动授予新的网络操作权限。自动恢复判定、重试次数和退避间隔保持不变。
+v1.2.3 兼容 v1.2.2 的配置和已有日志。新安装默认观察，升级不自动授予新的网络操作权限。
 
-- 单次探测增加本机实测耗时。成功回包同时显示 Windows RTT。回包异常时记录 IP_STATUS，未收到回包或句柄创建失败时读取 Windows 错误码。
-- `--diagnose --verify` 显示本次探测明细。`--report 24` 中的 `gateway_ping` 汇总最近 24 小时的记录，各轮失败可与同轮 DNS、TCP 和 HTTPS 结果对照。报告最多列出最近 20 条失败，仍统计窗口内所有有效探测。
-- 旧版样本只保留当时的成败结果，错误码和耗时不作推算。测试时间窗内没有发起的 HTTPS 检查也不记为失败。
-- 保留原先的网卡绑定和 900 毫秒默认等待上限。新增诊断不会为一次检测额外发送 Ping，也不会因网关单次未应答而切换公网正常的连接。
+- 两条校园网都无公网、正在等待下一轮复验时，如果确认原无线关联已经丢失，守护会提前重新搜网。这也覆盖轮换连接失败后丢失原网络的情况。
+- Windows 自动接入无公网网络时，仍需同一网卡的事件与持续离线证据。用户手动选网、网络已恢复或证据不足时保留当前连接。
+- 只剩一条网络可连接时，持续扫描与单网连接冷却分别计时。已经关联并获得 IPv4 的操作不会因为公网复验失败而扣减单网连接失败次数。
+- 暂停后恢复、休眠唤醒和系统时钟回拨后，重新收集连续故障证据。唤醒后立即复查公网 HTTPS。已有修复次数和凭据拒绝保护继续有效。
+- `--status` 增加预计下次扫描时间与单网冷却截止时间。`--report 24` 中的 `link_loss_searches` 可核对失联原因、原定等待时间和实际扫描结果。
+
+## 网关 ICMP 诊断
+
+默认 Ping 等待上限由 900 毫秒调整为 1000 毫秒，每轮只发送一次。成功和失败均记录等待参数。`gateway_ping.by_timeout_ms` 按已有参数分组统计 11010 错误和提前返回次数，旧样本缺少的参数单列。这个设置与单网连接失败后默认 900 **秒**的冷却时间相互独立。
 
 ## 延续的双网能力
 
@@ -21,7 +26,7 @@ v1.2.2 兼容 v1.2.1 的配置和已有日志。新安装仍采用观察模式�
 
 ## 安装和迁移
 
-发行文件包括 [CampusNetGuard-1.2.2-windows-x64.zip](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.zip) 和[对应的 SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.sha256)。校验后完整解压，无需另装 Python。二进制未签名。
+发行文件包括 [CampusNetGuard-1.2.3-windows-x64.zip](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.3/CampusNetGuard-1.2.3-windows-x64.zip) 和[对应的 SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.3/CampusNetGuard-1.2.3-windows-x64.sha256)。校验后完整解压，无需另装 Python。二进制未签名。
 
 旧版升级时保留旧目录和本机数据备份。先在旧目录卸载任务，默认保留数据。在新目录运行 `.\install.ps1 -ValidateOnly` 预检，再以原用户安装。不要在守护程序运行时覆盖文件，也不要同时注册源码版和打包版。回滚时先卸载新目录的任务，再从原目录安装旧版。
 
@@ -38,7 +43,7 @@ $python = '.\.venv-build\Scripts\python.exe'
 & $python -m pip check
 & $python -B -m unittest discover -s tests -v
 & $python -B tools/build_windows.py
-Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.2-windows-x64.zip
+Get-FileHash -Algorithm SHA256 .\dist\CampusNetGuard-1.2.3-windows-x64.zip
 ```
 
 打包脚本从上游下载第三方许可文本及 pystray 源码，在临时目录构建，检查版本、托盘模块和 ZIP 完整性，输出 ZIP 与校验文件。详见 [第三方组件说明](THIRD_PARTY_NOTICES.md)。不同构建的文件时间等元数据可能不同，校验文件对应同一次构建。

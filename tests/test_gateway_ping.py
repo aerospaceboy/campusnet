@@ -32,13 +32,14 @@ class GatewayPingTests(unittest.TestCase):
         self.status = 0
         self.rtt = 0
         self.error = None
+        self.expected_timeout_ms = 1000
 
     def reply(self, handle, event, apc, context, source, destination, request, size, options,
               buffer, length, timeout):
         self.assertEqual((handle, event, apc, context), (42, None, None, None))
         self.assertEqual(source, int.from_bytes(bytes((192, 0, 2, 8)), "little"))
         self.assertEqual(destination, int.from_bytes(bytes((192, 0, 2, 1)), "little"))
-        self.assertEqual(timeout, 900)
+        self.assertEqual(timeout, self.expected_timeout_ms)
         # Even a plausible header must not be trusted when Windows reports zero replies.
         address = destination if self.address_matches else source
         struct.pack_into("<III", buffer, 0, address, self.status, self.rtt)
@@ -52,6 +53,7 @@ class GatewayPingTests(unittest.TestCase):
         with patch.object(probe.time, "perf_counter_ns", side_effect=[1000000, 2543000]):
             self.assertIs(probe.ping(GATEWAY, source_ip=SOURCE, details=data), True)
         self.assertEqual(data["elapsed_ms"], 1.543)
+        self.assertEqual(data["timeout_ms"], 1000)
         self.assertEqual(data["rtt_ms"], 0)
         self.assertEqual(data["status"], 0)
         self.assertNotIn("win_error", data)
@@ -67,12 +69,29 @@ class GatewayPingTests(unittest.TestCase):
             self.assertIs(probe.ping(GATEWAY, source_ip=SOURCE, details=data), False)
         self.assertEqual(data["win_error"], 11010)
         self.assertEqual(data["reason"], "timeout")
-        self.assertEqual(data["timeout_ms"], 900)
+        self.assertEqual(data["timeout_ms"], 1000)
         self.assertEqual(data["elapsed_ms"], 936.125)
         self.assertGreater(data["started_ts"], 0)
         self.assertIsNone(data.get("status"))
         self.assertIsNone(data.get("rtt_ms"))
         self.api.IcmpCloseHandle.assert_called_once_with(42)
+
+    def test_explicit_timeout_is_sent_and_recorded_for_both_outcomes(self):
+        self.expected_timeout_ms = 1500
+        for error in (None, 11010):
+            self.error = error
+            data = {}
+            self.assertIs(probe.ping(GATEWAY, 1500, source_ip=SOURCE, details=data), error is None)
+            self.assertEqual(data["timeout_ms"], 1500)
+        self.assertEqual(self.api.IcmpSendEcho2Ex.call_count, 2)
+
+    def test_early_timeout_preserves_actual_elapsed_and_does_not_send_a_second_ping(self):
+        self.error = 11010
+        data = {}
+        with patch.object(probe.time, "perf_counter_ns", side_effect=[0, 2500000]):
+            self.assertFalse(probe.ping(GATEWAY, source_ip=SOURCE, details=data))
+        self.assertEqual((data["timeout_ms"], data["elapsed_ms"], data["win_error"]), (1000, 2.5, 11010))
+        self.api.IcmpSendEcho2Ex.assert_called_once()
 
     def test_reply_error_and_unexpected_responder_are_not_timeouts(self):
         for status, matches, why in ((11003, True, "reply_error"), (0, False, "unexpected_reply"),
@@ -155,6 +174,7 @@ class GatewayPingTests(unittest.TestCase):
                 self.assertEqual(row["status"], "ok")
                 self.assertEqual(row["mode"], "automatic")
                 self.assertEqual(row["gateway_ping"]["win_error"], 11010)
+                self.assertEqual(row["gateway_ping"]["timeout_ms"], 1000)
                 self.assertGreaterEqual(row["gateway_ping"]["elapsed_ms"], 0)
             self.assertEqual(worker.fail_streak, 0)
             self.assertIsNone(worker.incident)
@@ -188,10 +208,59 @@ class GatewayPingTests(unittest.TestCase):
             self.assertEqual(main.cmd_diagnose(cfg, verify=True), 0)
         self.assertIn("11010", output.getvalue())
         self.assertIn("耗时", output.getvalue())
+        self.assertIn("等待上限 1000 ms", output.getvalue())
         self.assertNotIn("RTT", output.getvalue())
 
+    def test_healthy_gateway_reports_the_native_timeout_and_preserves_the_cooldown(self):
+        cfg = self.simulated_wlan()
+        self.rtt = 3
+        result = diagnose.diagnose(cfg)
+        self.assertTrue(result.healthy)
+        self.assertEqual(result.evidence["gateway_ping"]["timeout_ms"], 1000)
+        self.assertEqual(result.evidence["gateway_ping"]["rtt_ms"], 3)
+        self.assertEqual(cfg["backoff"]["cooldown"], 900)
+        self.api.IcmpSendEcho2Ex.assert_called_once()
 
 class GatewayReportTests(unittest.TestCase):
+    def test_mixed_limits_count_early_11010_only_with_actual_measurements(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
+            logs = Path(folder, "logs")
+            logs.mkdir()
+            start = time.time() - 120
+            rows = [
+                (True, None),
+                (True, {"status": 0, "elapsed_ms": 3}),
+                (False, {"win_error": 11010, "timeout_ms": 900, "elapsed_ms": 6}),
+                (True, {"status": 0, "timeout_ms": 1000, "elapsed_ms": 4}),
+                (False, {"status": 11010, "timeout_ms": 1000, "elapsed_ms": 1010}),
+                (False, {"win_error": 5, "timeout_ms": 1000, "elapsed_ms": 1}),
+            ]
+            with (logs / "guard.log").open("w", encoding="utf-8") as stream:
+                for n, (ok, ping) in enumerate(rows):
+                    item = {"kind": "sample", "run": "test", "time": start + n, "mode": "automatic",
+                            "status": "ok", "gw": ok, "gateway_ping": ping}
+                    stream.write(journal._MARKER + json.dumps(item) + "\n")
+            stats = journal.report(1)["gateway_ping"]
+        self.assertEqual(stats["unknown_timeout_probes"], 2)
+        self.assertEqual(stats["by_timeout_ms"]["900"],
+                         {"probes": 1, "failed": 1, "reported_11010": 1, "early_11010": 1})
+        self.assertEqual(stats["by_timeout_ms"]["1000"],
+                         {"probes": 3, "failed": 2, "reported_11010": 1, "early_11010": 0})
+
+    def test_report_distinguishes_old_and_new_timeouts_without_relabeling_history(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
+            logs = Path(folder, "logs")
+            logs.mkdir()
+            start = time.time() - 40
+            with (logs / "guard.log").open("w", encoding="utf-8") as stream:
+                for n, limit in enumerate((900, 1000)):
+                    ping = {"win_error": 11010, "reason": "timeout", "elapsed_ms": 2.5, "timeout_ms": limit}
+                    row = {"kind": "sample", "run": "test", "time": start + n * 10, "mode": "automatic",
+                           "status": "ok", "gw": False, "gateway_ping": ping}
+                    stream.write(journal._MARKER + json.dumps(row) + "\n")
+            summary = journal.report(1)["gateway_ping"]
+        self.assertEqual([r["gateway_ping"]["timeout_ms"] for r in summary["recent_failures"]], [1000, 900])
+
     def test_report_keeps_the_latest_twenty_failures_in_timestamp_order(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(journal.paths, "data_dir", return_value=folder):
             logs = Path(folder, "logs")

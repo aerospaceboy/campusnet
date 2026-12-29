@@ -2,15 +2,17 @@
 
 面向 Windows 的校园网守护工具，支持武汉理工大学 **WHUT-WLAN** 和 **WHUT-1X**。它通过指定无线网卡检查公网是否可用。启用双网切换后，当前网络失效时会尝试另一条。只有同一网卡通过公网 HTTPS 验证才确认恢复。备用网络可用时会继续使用，避免无故切回。
 
-**[下载 v1.2.2 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.zip)** · [SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.2/CampusNetGuard-1.2.2-windows-x64.sha256) · [升级与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
+**[下载 v1.2.3 · Windows x64](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.3/CampusNetGuard-1.2.3-windows-x64.zip)** · [SHA-256 校验文件](https://github.com/aerospaceboy/campusnet/releases/download/v1.2.3/CampusNetGuard-1.2.3-windows-x64.sha256) · [升级与构建](RELEASE.md) · [验收报告](ACCEPTANCE.md)
 
 本项目由社区维护，与学校无隶属关系。需具备合法校园网使用权限，并在 Windows 中保存目标网络配置。程序沿用 Windows 认证和证书验证。校方要求重新输入凭据或处理账号状态时，可能仍需人工操作。
 
-## v1.2.2 更新
+## v1.2.3 更新
 
-本版新增[网关 Ping 明细](#网关-ping-明细)。当网关未通过 ICMP 检查时，可以查看 Windows 返回的错误码、探测实际耗时，以及同一轮 DNS、TCP 和 HTTPS 的结果。成功回包另有 Windows 往返时延（RTT）。
+当两条校园网都没有公网时，守护会逐步拉长轮换间隔。如果这时原来的 Wi-Fi 也断了，v1.2.3 会在确认失联后提前重扫。只要有一条网络通过同接口 HTTPS 复验，就停止切换。
 
-**自动恢复策略与 v1.2.1 一致。** 每次网关检查仍只发送一次 Ping，默认等待上限为 900 毫秒。单次 Ping 失败且 DNS、公网正常时，守护保持当前连接。升级不改变已有恢复权限，也不要求修改配置。
+- **避免无效重连。** 只有一个网络可连接时，连续连接失败会进入单网冷却，守护仍会寻找另一条。已关联并获得 IPv4 后的公网失败单独处理。
+- **保留手动选网。** Windows 自动接入其他 Wi-Fi 时，只有连接事件和持续离线证据都匹配才尝试返回校园网。暂停后恢复、休眠唤醒或系统时钟回拨后会重新确认故障。
+- **更容易核对恢复过程。** `--status` 显示下次扫描和冷却时间，`--report 24` 增加失联重扫记录。[网关 Ping](#网关-ping-明细) 的默认等待上限由 900 毫秒调整为 1000 毫秒，每轮仍只发送一次。
 
 **首次安装默认为观察模式。** 自动切换、直接修复和无感认证试验分别授权。自然认证过期后的无人值守恢复仍待真实事件验证。
 
@@ -23,7 +25,7 @@
 ```powershell
 $ErrorActionPreference = 'Stop'
 Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Force
-$file = 'CampusNetGuard-1.2.2-windows-x64'
+$file = 'CampusNetGuard-1.2.3-windows-x64'
 $expected = ((Get-Content -LiteralPath ".\$file.sha256" -Raw) -split '\s+')[0]
 if ((Get-FileHash -LiteralPath ".\$file.zip" -Algorithm SHA256).Hash -ne $expected) {
     throw 'SHA-256 mismatch'
@@ -97,6 +99,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
 
 默认每 10 秒采样，健康期间约每 30 秒复核一次公网 HTTPS。探测绑定接口和 IPv4 源地址，校验证书、主机名及响应内容。接口或关联在操作中发生变化时，放弃原判断。服务端故障、接入点不可见、退避及认证要求可能使恢复超过 60 秒。
 
+### 双网退避期间失去关联
+
+双网轮换期间，默认连续两次确认原无线关联已丢失后，守护会提前重扫一次。即使是轮换尝试失败导致原关联丢失，也按同一规则处理。关联未变时，继续遵守原退避时间。每次扫描都等待 Windows 确认，检查网卡、连接和操作许可后才执行切换。
+
+- 两条校园网都可连接时，这次重扫可以先后验证两个符合条件的目标。任一目标通过同接口 HTTPS 就停止。两条仍失败时保留双网退避轮次。
+- 仅一条可连接时，按单网规则持续扫描。连续 3 次未能连接并获得地址后，默认等待 900 秒再次尝试该网络。另一条网络恢复后仍可接入。已经关联并获得地址的网络即便暂时没有公网，也不会因此消耗连接失败次数。
+- 冷却期间可以查看 `--status`。报告中的 `link_loss_searches` 记录触发原因、原退避剩余秒数 `previous_wait_s`、扫描编号和扫描状态。该数值表示确认失联时还要等多久，不能直接当作恢复耗时。单次故障文件保留重扫总次数和最近一次记录。
+
 ### 两项独立的可选许可
 
 - **直接重连和 DHCP 续约**需要本机对应网络、接口和故障类型的实网证据。用 `--enable-verified <证据目录> --enable-fault wifi_disconnected --enable-fault no_ip` 导入通过复核的项目。默认每次故障每类最多尝试 3 次。双网轮流复验独立计数。安装包不附带实网授权。
@@ -112,7 +122,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
 
 | 命令 | 用途 |
 |---|---|
-| `.\CampusNetGuard.exe --status` | 最近采样、运行模式、许可、扫描结果、下次复验和待处理告警 |
+| `.\CampusNetGuard.exe --status` | 最近采样、运行模式、许可、下次扫描或轮换复验时间、单网冷却和告警 |
 | `.\CampusNetGuard.exe --diagnose --verify` | 对当前目标执行一次只读诊断与公网 HTTPS 验证 |
 | `.\CampusNetGuard.exe --auth-report` | 查看筛选后的无线配置字段和 Windows 认证事件 |
 | `.\CampusNetGuard.exe --report 24` | 汇总近 24 小时检测、故障、修复、扫描与复验，可替换为其他小时数 |
@@ -128,8 +138,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Check the WLAN settings' }
 
 ```powershell
 $report = & .\CampusNetGuard.exe --report 24 | Out-String | ConvertFrom-Json
+$report.link_loss_searches | Select-Object -Last 5
 $ping = $report.gateway_ping
-$ping | Select-Object probes, measured, failed
+$ping | Select-Object probes, measured, failed, unknown_timeout_probes
+$ping.by_timeout_ms | ConvertTo-Json -Depth 4
 $ping.latest | ConvertTo-Json -Depth 4
 $ping.recent_failures | Select-Object -First 5 | ConvertTo-Json -Depth 4
 ```
@@ -142,11 +154,14 @@ $ping.recent_failures | Select-Object -First 5 | ConvertTo-Json -Depth 4
 | `elapsed_ms` | 本机以单调时钟测得的单次 Ping 耗时，单位为毫秒，不含排队或其他网络探测。 |
 | `rtt_ms` | 成功回包的 Windows 往返时延。0 毫秒是有效读数。 |
 | `status` / `win_error` | `gateway_ping.status` 是回包的 IP_STATUS。创建句柄失败或未收到回包时，`win_error` 保存 Windows 提供的错误码。外层 `status` 表示整轮网络诊断结果。 |
-| `reason` / `started_ts` / `timeout_ms` | 失败原因、探测起点的 Unix 时间和配置的等待上限。默认 900 毫秒，实际耗时单独测量。 |
+| `timeout_ms` | 传给 Windows 的等待上限。v1.2.3 默认 1000 毫秒，有效探测无论成败都会记录。旧样本保留原值，缺失字段不回填。 |
+| `reason` / `started_ts` | 失败原因和失败探测开始时的 Unix 时间。 |
 
 失败原因包括 `timeout`（11010）、`reply_error`（回包状态异常）、`unexpected_reply`（回复地址不符）、`send_error`（调用返回错误）、`open_error`（句柄不可用）、`no_reply`（无回包且无错误码）和 `invalid_address`（地址无效）。旧版只记录成败的样本仍参与统计，缺失的明细显示为 `null`。新增的 Ping 字段不包含 IP 地址或设备标识。
 
 例如，`reason` 为 `timeout` 且 `win_error` 为 `11010` 时，表示本次 Ping 超时。要判断是否真的掉线，还需结合本轮 DNS、TCP 和前后 HTTPS 结果。网关探测本身无法证明某个应用的会话一直在线。
+
+报告会按实际记录的等待上限分组。`gateway_ping.by_timeout_ms` 中的 `reported_11010` 为超时码出现次数，`early_11010` 为其中实测耗时小于等待上限的次数。这只描述返回时机，无法据此判定是否丢包。旧版有些成功记录缺少等待上限，归入 `unknown_timeout_probes`，不强行推算或比较不同版本的失败率。
 
 ## 升级与卸载
 

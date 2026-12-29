@@ -62,9 +62,7 @@ class Guard:
         self.last_diag: Diagnosis | None = None
         self.paused = False
         self.recovering = False
-        self.fail_streak = 0
-        self._auto_join_record = None
-        self._auto_join_failures = 0
+        self._reset_confirmation()
         self._auth_read_at = 0.0
         self._resource_read_at = 0.0
         self._https_read_at = 0.0
@@ -235,7 +233,16 @@ class Guard:
         finally:
             self._repair_lock.release()
 
+    def _reset_confirmation(self) -> None:
+        """Restart consecutive sampling without granting new repair or authentication attempts."""
+        self.fail_streak = 0
+        self._unassociated_samples = 0
+        self._auto_join_record = None
+        self._auto_join_failures = 0
+
     def set_paused(self, paused: bool) -> None:
+        if self.paused != paused:
+            self._reset_confirmation()
         self.paused = paused
         log.info("守护已%s", "暂停" if paused else "恢复")
 
@@ -385,13 +392,12 @@ class Guard:
         self._write_incident(d, verified=d.evidence.get("https_ok"), finished=False, refresh_events=True)
 
     def _clear_outage(self) -> None:
-        self.fail_streak = self.attempt = 0
+        self._reset_confirmation()
+        self.attempt = 0
         self._egress_failures = 0
         self._poll_period = self.interval
         self.fault_attempts.clear()
         self.failover.clear()
-        self._auto_join_record = None
-        self._auto_join_failures = 0
         self._st.pop("offline_auto_join", None)
         self.next_attempt_ts = 0
         self.incident_ts = None
@@ -413,6 +419,8 @@ class Guard:
             total_sleep = power.sleep_seconds()
             if total_sleep - last_sleep >= 2.0:
                 journal.record("resume", self.run_id, slept_s=round(total_sleep - last_sleep, 2))
+                self._reset_confirmation()
+                self._https_read_at = 0
                 self._st.pop("continuous", None)
                 next_check = self.last_beat
             last_sleep = total_sleep
@@ -459,6 +467,7 @@ class Guard:
             if self.incident:
                 self.incident["clock_rollback_s"] = self.incident.get("clock_rollback_s", 0) + offset
         self._auth_read_at = self._https_read_at = self._resource_read_at = self._report_retry_ts = 0
+        self._reset_confirmation()
         self._st.pop("continuous", None)
         journal.record("clock_rollback", self.run_id, offset_s=round(offset, 3))
 
@@ -487,6 +496,12 @@ class Guard:
         if d.interface_guid and d.interface_guid != self.retry_guid:
             self._clear_outage()
             self.retry_guid = d.interface_guid
+        unassociated = (d.interface_guid == self.interface_guid and not d.ssid
+                        and d.status in (NetStatus.WIFI_DISCONNECTED, NetStatus.AUTH_FAILED, NetStatus.OFF_TARGET))
+        self._unassociated_samples = self._unassociated_samples + 1 if unassociated else 0
+        if (self.failover.get("phase") == "recheck" and d.interface_guid == self.interface_guid
+                and d.ssid in self.failover_scope[:2] and d.status is not NetStatus.UNKNOWN):
+            self.failover["recheck_linked"] = True
         self._egress_failures = self._egress_failures + 1 if d.status is NetStatus.UPSTREAM_DOWN else 0
         egress_delay = min(120, self.interval * (2 ** min(4, self._egress_failures)))
         self._poll_period = max(self.interval, egress_delay)
@@ -554,7 +569,7 @@ class Guard:
         should_check = force or self.fail_streak >= self.threshold
         phase = self.failover.get("phase")
         can_failover = self._failover_allowed() and (phase != "done" or not d.ssid)
-        if should_check and can_failover and now >= self.failover.get("next_check_ts", 0):
+        if should_check and can_failover and self._failover_due(d, now):
             if d.interface_guid != self.interface_guid or (d.ssid and d.ssid != self.ssid):
                 return
             d = self._try_failover(d)
@@ -630,8 +645,28 @@ class Guard:
             self.incident["offline_auto_join"] = {"record_id": record, "public_https": reachable,
                                                   "no_ipv4": no_ipv4, "checked_ts": now}
             self._alert("auto_join_offline", "Windows 自动连接的 Wi-Fi 无法上网，正在查找校园网。", d)
-        if now >= self.failover.get("next_check_ts", 0):
+        if self._failover_due(d, now):
             self._try_failover(d)
+
+    def _failover_due(self, d: Diagnosis, now: float) -> bool:
+        """A confirmed loss of the campus association starts one new search, not a new retry budget."""
+        prior = self.failover
+        if (prior.get("phase") == "recheck" and prior.get("recheck_linked")
+                and d.interface_guid == self.interface_guid
+                and (not d.ssid or d.evidence.get("offline_auto_join"))):
+            if not d.ssid and self._unassociated_samples < self.threshold:
+                return False
+            # An external network reaches this point only after the Windows and HTTPS checks.
+            # Consume this transition before scanning, including across a process restart.
+            self._unassociated_samples = 0
+            prior["pending_link_loss"] = {
+                "reason": "offline_auto_join" if d.evidence.get("offline_auto_join") else "association_lost",
+                "confirmed_ts": now, "previous_wait_s": round(max(0, prior.get("next_check_ts", now) - now), 3),
+                "recheck_round": prior.get("recheck_round", 0),
+            }
+            prior.update(phase="await_visibility", recheck_linked=False, waiting_for_either=True,
+                         next_check_ts=now)
+        return now >= prior.get("next_check_ts", 0)
 
     def _read_network(self, ssid: str) -> Diagnosis:
         cfg = {**self.cfg, "ssid": ssid}
@@ -662,6 +697,12 @@ class Guard:
         )
         self.last_beat = power.awake_seconds()
         self._st["last_scan"] = asdict(scan)
+        if trigger := self.failover.pop("pending_link_loss", None):
+            search = {**trigger, "scan_id": scan.scan_id, "scan_status": scan.status}
+            journal.record("link_loss_search", self.run_id, incident=(self.incident or {}).get("id"), **search)
+            if self.incident:
+                self.incident["last_link_loss_search"] = search
+                self.incident["link_loss_search_count"] = self.incident.get("link_loss_search_count", 0) + 1
         if self.incident:
             self.incident["scan_count"] = self.incident.get("scan_count", 0) + 1
             self.incident["last_scan"] = self._st["last_scan"]
@@ -691,6 +732,7 @@ class Guard:
             action = "disabled"
         else:
             attempts = self.failover.setdefault("connection_attempts", {})
+            previous_due = self.failover.get("join_after", {}).get(target)
             attempts[target] = attempts.get(target, 0) + 1
             if attempts[target] >= self.max_attempts:
                 self.failover.setdefault("join_after", {})[target] = time.time() + self.cooldown
@@ -703,10 +745,17 @@ class Guard:
             )
             self.last_beat = power.awake_seconds()
             action = result.reason or ("connected" if result.ok else "connect_failed")
-            if action not in ("connected", "connect_failed"):
+            if action == "connected":
+                # Association with IPv4 succeeded. An Internet outage has its own rotation timer.
+                attempts.pop(target, None)
+                self.failover.get("join_after", {}).pop(target, None)
+                self.failover.get("absent_scans", {}).pop(target, None)
+            elif action != "connect_failed":
                 attempts[target] -= 1
-                if attempts[target] < self.max_attempts:
+                if previous_due is None:
                     self.failover.get("join_after", {}).pop(target, None)
+                else:
+                    self.failover["join_after"][target] = previous_due
             elif attempts[target] >= self.max_attempts:
                 self.failover.setdefault("join_after", {})[target] = time.time() + self.cooldown
         command_end = time.time()
@@ -808,8 +857,13 @@ class Guard:
         )
         self._poll_period = min(self.interval, delay)
 
-    def _schedule_recheck(self, checked: Diagnosis, last_ssid: str) -> None:
+    def _schedule_recheck(self, checked: Diagnosis, last_ssid: str, *, started_associated: bool = False) -> None:
         self._set_recheck(last_ssid, self.failover.get("recheck_round", 0) + 1)
+        self._unassociated_samples = 0
+        # A failed switch may have lost the source before its result was sampled.
+        self.failover["recheck_linked"] = started_associated or (
+            checked.interface_guid == self.interface_guid and checked.ssid in self.failover_scope[:2]
+        )
         journal.record(
             "failover_backoff", self.run_id, incident=(self.incident or {}).get("id"),
             next_ssid=self.failover["next_ssid"], round=self.failover["recheck_round"],
@@ -892,8 +946,8 @@ class Guard:
             self.rejected_ssids.add(self.ssid)
 
         order = [alternate, source]
-        rotating = bool(self.failover.get("recheck_round"))
-        if rotating and searching:
+        previous_round = bool(self.failover.get("recheck_round"))
+        if previous_round and searching:
             preferred = self.failover.get("next_ssid", alternate)
             order = sorted(pair, key=lambda ssid: ssid != preferred)
         elif self.failover.get("phase") == "alternate" and not searching:
@@ -903,9 +957,14 @@ class Guard:
             order = pair  # Both returned in one scan: prefer the configured primary.
         attempts = self.failover.get("connection_attempts", {})
         available = [ssid for ssid in order if scan.can_connect(ssid) and ssid not in self.rejected_ssids]
+        # A prior dual-network round must never disable single-network cooldown or rescans.
+        rotating = previous_round and len(available) == 2
         if rotating:
-            # One switch per deadline. The connected network is checked on every regular poll.
+            # A normal turn tries one target. After losing the link, try both eligible
+            # networks once before resuming the previous dual-network backoff.
             candidates = available[:1]
+            if searching and self.failover.get("phase") == "await_visibility":
+                candidates = [name for name in available if attempts.get(name, 0) < self.max_attempts] or candidates
         else:
             self._track_reappearance(scan)
             candidates = [ssid for ssid in available if attempts.get(ssid, 0) < self.max_attempts]
@@ -988,7 +1047,8 @@ class Guard:
             if checked.ssid in pair:
                 self._select_ssid(checked.ssid)
             self.last_diag = checked
-            self._schedule_recheck(checked, checked.ssid if checked.ssid in pair else candidates[-1])
+            self._schedule_recheck(checked, checked.ssid if checked.ssid in pair else candidates[-1],
+                                   started_associated=not searching)
             return checked if checked.ssid in pair else None
         if not checked.ssid or (auto_join and checked.ssid == auto_join.ssid):
             self._await_visibility(d, interrupted=True)

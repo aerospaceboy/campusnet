@@ -136,6 +136,8 @@ def cmd_diagnose(cfg: dict, verify: bool = False) -> int:
     fields = [_probe_text(d.gateway_ok, "有应答", "未通过")]
     if "elapsed_ms" in ping:
         fields.append(f"耗时 {ping['elapsed_ms']:.3f} ms")
+    if "timeout_ms" in ping:
+        fields.append(f"等待上限 {ping['timeout_ms']} ms")
     if "rtt_ms" in ping:
         fields.append(f"RTT {ping['rtt_ms']} ms")
     if "status" in ping:
@@ -161,15 +163,24 @@ def cmd_status(cfg: dict) -> int:
     print(f"程序版本: {__version__}   最近采样进程版本: {st.get('worker_version') or '未记录'}")
     retry = st.get("retry", {})
     active = retry.get("ssid") or cfg.get("ssid")
+    outside_target = st.get("last_status") in (diagnose.NetStatus.WRONG_SSID.value, diagnose.NetStatus.OFF_TARGET.value)
     if cfg.get("fallback_ssid"):
         print(f"当前监测: {active}   首选: {cfg.get('ssid')}   备用: {cfg['fallback_ssid']}")
         switching = policy.permits_failover(cfg.get("ssid", ""), cfg["fallback_ssid"], cfg.get("interface_guid", ""))
         print(f"故障切换许可: {'已启用' if switching else '已关闭'}")
         pending = retry.get("failover", {})
-        if switching and st.get("mode") == "automatic" and pending.get("phase") == "recheck":
+        show_schedule = (switching and st.get("mode") == "automatic"
+                         and (not outside_target or st.get("offline_auto_join")))
+        if show_schedule and pending.get("phase") == "recheck":
             due = events.utc_to_local_str(pending["next_check_ts"])
             print(f"双网轮流复验: 第 {pending['recheck_round']} 轮，退避 {pending['recheck_delay_s']} 秒，"
                   f"预计 {due} 检查 {pending['next_ssid']}")
+        elif show_schedule and pending.get("phase") == "await_visibility" and pending.get("next_check_ts"):
+            print(f"下次扫描预计时间 {events.utc_to_local_str(pending['next_check_ts'])}")
+            for ssid in (cfg.get("ssid"), cfg["fallback_ssid"]):
+                due = pending.get("join_after", {}).get(ssid, 0)
+                if due > time.time() and ssid not in retry.get("rejected_ssids", []):
+                    print(f"{ssid} 单网连接冷却至 {events.utc_to_local_str(due)}，期间继续扫描")
         if last_switch := st.get("last_verified_failover"):
             print(f"最近通过 HTTPS 复验的切换: {last_switch['ssid']}，{events.utc_to_local_str(last_switch['time'])}")
         if scan := st.get("last_scan"):
@@ -213,7 +224,6 @@ def cmd_status(cfg: dict) -> int:
     active_faults = approved["enabled_faults"] if approved.get("ssid") == active else []
     print("当前 SSID 获准修复的故障: " + (", ".join(active_faults) or "无"))
     attention = (st.get("open_incident") or {}).get("attention")
-    outside_target = st.get("last_status") in (diagnose.NetStatus.WRONG_SSID.value, diagnose.NetStatus.OFF_TARGET.value)
     if attention and (not outside_target or st.get("offline_auto_join") or attention.get("reason") == "credentials"):
         print(f"告警 {attention['message']}")
     stop_marker = Path(paths.data_dir(), "stopped.flag")

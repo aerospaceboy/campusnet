@@ -1,7 +1,10 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 from itertools import product
 from unittest.mock import patch
 
+import main
 from campusnet import config, guard, remedy, wlan
 from campusnet.diagnose import Diagnosis, NetStatus
 
@@ -683,6 +686,276 @@ class FailoverTests(unittest.TestCase):
                 worker._cycle_once(force=True)
                 self.assertEqual(self.switches, expected)
                 self.assertEqual(worker.failover, {})
+
+    def long_outage(self, clock):
+        self.status = {PRIMARY: NetStatus.UPSTREAM_DOWN, BACKUP: NetStatus.UPSTREAM_DOWN}
+        worker = self.worker({"last_ok_ts": clock.return_value - 1})
+        for _ in range(25):
+            worker._cycle_once()
+            if worker.failover.get("recheck_delay_s") == 120:
+                break
+            clock.return_value += 10
+        self.assertEqual(worker.failover["phase"], "recheck")
+        self.assertEqual(worker.failover["next_check_ts"], clock.return_value + 120)
+        self.switches.clear()
+        self.scans.reset_mock()
+        return worker
+
+    def test_new_link_loss_does_not_wait_out_the_previous_egress_backoff(self):
+        for initial, restart in product((PRIMARY, BACKUP), (False, True)):
+            with (self.subTest(initial=initial, restart=restart),
+                  patch.object(guard.time, "time", return_value=10000) as clock):
+                self.current = initial
+                self.visible = {PRIMARY, BACKUP}
+                worker = self.long_outage(clock)
+                other = worker.failover["next_ssid"]
+                if restart:
+                    worker = self.worker(worker._st)
+                self.current = ""
+                self.visible = {other}
+                self.status[other] = NetStatus.OK
+                clock.return_value += 10
+                worker._cycle_once()
+                self.scans.assert_not_called()
+                clock.return_value += 10
+                worker._cycle_once()
+                self.assertEqual(self.switches, [other])
+                self.assertEqual(self.scans.call_count, 1)
+                self.assertIsNone(worker.incident)
+                self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_offline_auto_join_during_long_backoff_requires_fresh_proof(self):
+        with (patch.object(guard.time, "time", return_value=10000) as clock,
+              patch.object(guard.events, "offline_auto_join", return_value=None) as history,
+              patch.object(guard.diagnose, "associated_https", return_value=True) as https):
+            worker = self.long_outage(clock)
+            other = worker.failover["next_ssid"]
+            self.current = "External"
+            self.visible = {other}
+            self.status[other] = NetStatus.OK
+            for proof, online in ((None, False), (13, True), (13, False), (14, False)):
+                clock.return_value += 10
+                history.return_value = proof
+                https.return_value = online
+                worker._cycle_once()
+                self.scans.assert_not_called()
+            clock.return_value += 10
+            worker._cycle_once()
+            self.assertEqual(self.switches, [other])
+            self.assertIsNone(worker.incident)
+
+    def test_brief_loss_or_unknown_sample_does_not_advance_a_scheduled_turn(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            original = self.current
+            deadline = worker.failover["next_check_ts"]
+            for index in range(4):
+                clock.return_value += 10
+                self.current = original if index == 3 else ""
+                if index == 1:
+                    with patch.object(guard.diagnose, "diagnose", return_value=Diagnosis(status=NetStatus.UNKNOWN)):
+                        worker._cycle_once()
+                else:
+                    worker._cycle_once()
+            self.assertEqual(worker.failover["next_check_ts"], deadline)
+            self.scans.assert_not_called()
+            self.assertEqual(self.switches, [])
+
+    def test_only_one_network_left_after_rotation_obeys_cooldown_and_keeps_searching(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            original = self.current
+            other = worker.failover["next_ssid"]
+            self.current = ""
+            self.visible = {other}
+            with patch.object(guard.remedy, "reconnect", return_value=remedy.RemedyResult(False, "reconnect")) as join:
+                for tick in range(1, 76):
+                    clock.return_value += 10
+                    if tick in (22, 41):
+                        worker = self.worker(worker._st)
+                    worker._cycle_once()
+                self.assertEqual(join.call_count, 3)
+                self.assertGreaterEqual(self.scans.call_count, 24)
+                self.assertGreater(worker.failover["join_after"][other], clock.return_value)
+            self.visible.add(original)
+            self.status[original] = NetStatus.OK
+            clock.return_value += 30
+            worker._cycle_once()
+            self.assertEqual(self.switches, [original])
+            self.assertIsNone(worker.incident)
+
+    def test_scheduled_switch_drops_the_link_and_original_network_returns(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            original = self.current
+
+            def fail_and_drop(target, **kwargs):
+                self.current = ""
+                self.status[original] = NetStatus.OK
+                return remedy.RemedyResult(False, "reconnect")
+
+            clock.return_value += 120
+            with patch.object(guard.remedy, "reconnect", side_effect=fail_and_drop):
+                worker._cycle_once()
+            self.assertEqual(self.current, "")
+            self.visible = {original}
+            worker = self.worker(worker._st)
+            for _ in range(2):
+                clock.return_value += 10
+                worker._cycle_once()
+            self.assertEqual(self.switches, [original])
+            self.assertIsNone(worker.incident)
+            self.assertTrue(worker._st["last_https"]["verified"])
+
+    def test_loss_confirmation_is_not_reused_after_reacquiring_a_network(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            self.current = ""
+            for _ in range(2):
+                clock.return_value += 10
+                worker._cycle_once()
+            self.assertTrue(self.current)
+            self.assertEqual(self.scans.call_count, 1)
+            self.assertEqual(len(self.switches), 2)
+            self.current = ""
+            clock.return_value += 10
+            worker._cycle_once()
+            self.assertEqual(self.scans.call_count, 1)
+            self.assertEqual(len(self.switches), 2)
+
+    def test_pause_breaks_a_disconnection_confirmation_sequence(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            self.current = ""
+            clock.return_value += 10
+            worker._cycle_once()
+            worker.set_paused(True)
+            clock.return_value += 10
+            worker._cycle_once()
+            worker.set_paused(False)
+            clock.return_value += 10
+            worker._cycle_once()
+            self.scans.assert_not_called()
+            self.assertEqual(self.switches, [])
+            clock.return_value += 10
+            worker._cycle_once()
+            self.assertEqual(self.scans.call_count, 1)
+
+    def test_resume_checks_https_even_when_pre_sleep_success_is_recent(self):
+        self.status[PRIMARY] = NetStatus.OK
+        worker = self.worker()
+        worker.last_beat = 100
+        with (patch.object(guard.time, "time", return_value=10000),
+              patch.object(guard.power, "awake_seconds", return_value=100),
+              patch.object(guard.power, "sleep_seconds", side_effect=[0, 0, 5]),
+              patch.object(worker._stop, "is_set", side_effect=[False, False, True]),
+              patch.object(worker._stop, "wait"),
+              patch.object(guard.journal, "export_observation_checkpoints"),
+              patch.object(guard.diagnose, "diagnose_https", side_effect=self.https) as https):
+            worker._run()
+        self.assertEqual(https.call_count, 2)
+        self.assertEqual(self.switches, [])
+        self.assertEqual(self.repairs, [])
+
+    def test_cancelled_join_does_not_extend_the_expired_cooldown(self):
+        self.current = ""
+        self.visible = {BACKUP}
+        with (patch.object(guard.time, "time", return_value=10000) as clock,
+              patch.object(guard.remedy, "reconnect", return_value=remedy.RemedyResult(False, "reconnect")) as join):
+            worker = self.worker()
+            for _ in range(3):
+                worker._cycle_once(force=True)
+                clock.return_value += 30
+            deadline = worker.failover["join_after"][BACKUP]
+            self.assertEqual(join.call_count, 3)
+            clock.return_value = deadline
+            join.return_value = remedy.RemedyResult(False, "reconnect", reason="source_changed")
+            worker._cycle_once(force=True)
+            self.assertEqual(worker.failover["join_after"][BACKUP], deadline)
+            self.assertEqual(worker.failover["connection_attempts"][BACKUP], 3)
+        clock_time = deadline + 30
+        with patch.object(guard.time, "time", return_value=clock_time):
+            self.worker(worker._st)._cycle_once(force=True)
+        self.assertEqual(self.switches, [BACKUP])
+
+    def test_link_loss_search_explains_why_the_scan_was_advanced(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            self.current = ""
+            self.visible.clear()
+            for _ in range(2):
+                clock.return_value += 10
+                worker._cycle_once()
+            link_loss = worker.incident["last_link_loss_search"]
+            self.assertEqual(link_loss["reason"], "association_lost")
+            self.assertEqual(link_loss["previous_wait_s"], 100)
+            self.assertEqual(link_loss["scan_id"], worker._st["last_scan"]["scan_id"])
+            self.assertEqual(link_loss["scan_status"], "complete")
+            clock.return_value += 30
+            worker._cycle_once()
+            self.assertEqual(worker.incident["link_loss_search_count"], 1)
+            self.assertEqual(self.scans.call_count, 2)
+            self.assertEqual(self.switches, [])
+            out = io.StringIO()
+            with patch.object(guard.state, "load", return_value=worker._st), redirect_stdout(out):
+                main.cmd_status(self.cfg)
+            self.assertIn("下次扫描", out.getvalue())
+            self.assertNotIn("双网轮流复验", out.getvalue())
+
+    def test_early_search_does_not_replace_a_new_manual_or_working_network(self):
+        for change in ("manual", "restored", "pause", "revoked", "different_adapter", "rejected"):
+            with (self.subTest(change=change), patch.object(guard.time, "time", return_value=10000) as clock,
+                  patch.object(guard.policy, "permits_failover", return_value=True) as allowed):
+                self.current = PRIMARY
+                self.visible = {PRIMARY, BACKUP}
+                self.scans.side_effect = self.scan
+                worker = self.long_outage(clock)
+                other = worker.failover["next_ssid"]
+                self.current = ""
+                self.visible = {other}
+                self.status[other] = NetStatus.OK
+                if change == "rejected":
+                    worker.rejected_ssids.add(other)
+
+                def changed_while_scanning(*args, **kwargs):
+                    scan = self.scan(*args, **kwargs)
+                    if change == "manual":
+                        self.current = "Manual"
+                    if change == "restored":
+                        self.current = other
+                    if change == "pause":
+                        worker.set_paused(True)
+                    if change == "revoked":
+                        allowed.return_value = False
+                    if change == "different_adapter":
+                        scan.interface_guid = "{00000000-0000-4000-8000-000000000002}"
+                    return scan
+
+                self.scans.side_effect = changed_while_scanning
+                for _ in range(2):
+                    clock.return_value += 10
+                    worker._cycle_once()
+                self.assertEqual(self.scans.call_count, 1)
+                self.assertEqual(self.switches, [])
+                self.assertEqual(self.repairs, [])
+                self.assertNotIn("last_verified_failover", worker._st)
+
+    def test_link_loss_rechecks_both_once_then_preserves_long_dual_backoff(self):
+        with patch.object(guard.time, "time", return_value=10000) as clock:
+            worker = self.long_outage(clock)
+            self.current = ""
+            with patch.object(guard.remedy, "reconnect", return_value=remedy.RemedyResult(False, "reconnect")) as join:
+                for _ in range(13):
+                    clock.return_value += 10
+                    worker._cycle_once()
+                self.assertEqual(join.call_count, 2)
+                self.assertEqual(set(c.args[0] for c in join.call_args_list), {PRIMARY, BACKUP})
+                self.assertEqual(self.scans.call_count, 1)
+                self.assertEqual(worker.failover["next_check_ts"], clock.return_value + 10)
+                clock.return_value += 10
+                worker._cycle_once()
+                self.assertEqual(join.call_count, 3)
+                self.assertEqual(self.scans.call_count, 2)
 
     def test_egress_backoff_does_not_delay_an_authorized_first_failover(self):
         self.status[PRIMARY] = NetStatus.UPSTREAM_DOWN
